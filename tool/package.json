@@ -1,0 +1,9 @@
+{
+  "name": "tumbled-tool",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "pbf": "bun run ./bin/pbf.ts",
+    "pbl": "bun run ./bin/pbl.ts"
+  }
+}

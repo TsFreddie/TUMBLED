@@ -4,6 +4,10 @@
   "type": "module",
   "scripts": {
     "pbf": "bun run ./bin/pbf.ts",
-    "pbl": "bun run ./bin/pbl.ts"
+    "pbl": "bun run ./bin/pbl.ts",
+    "pages": "bun run ./scripts/combine.ts"
+  },
+  "dependencies": {
+    "freetype2": "^2.1.0"
   }
 }

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "bun run ./build.js",
+    "pages": "bun run ./tool/scripts/combine.ts",
     "typecheck": "bun check"
   },
   "devDependencies": {

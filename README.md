@@ -145,11 +145,34 @@ and packs every language in `build.js` (`en_CN` and `zh_CN`) into
 `build/TUMBLED_<locale>_<watch>.pbl`. The `zh_CN` catalog lives in
 `locale/`; see [locale/README.md](./locale/README.md) to update it.
 
+To regenerate the page character set after editing `tool/data/pages`:
+
+```bash
+cd tool && bun install   # once, for freetype2
+cd ..
+bun run pages            # writes build/pages.txt and gui/assets/pages.txt
+```
+
 Useful flags:
 
 - `--region TC` / `--region TC,HC,J,K` builds specific regional glyph variants.
 - `--all-regions` builds every configured regional set.
 - `--skip-previews` is accepted for compatibility; previews are static in this repo.
+
+## GUI Editor
+
+A native bitmap-font editor lives in [gui/](./gui/). It is written in Rust
+with egui on the wgpu renderer, browses the font projects under `fonts/`, shows
+each PebbleFontTool page with its coverage (`exists / total`), and edits glyph
+bitmaps directly. Thumbnails use integer pixel scaling with −/+ controls; the
+`refTop` guide is stored in each `font.json`.
+
+```bash
+cd gui
+cargo run --release
+```
+
+See [gui/README.md](./gui/README.md) for details.
 
 ## Licenses
 

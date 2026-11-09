@@ -18,6 +18,22 @@ fonts/TUMBLED_<size>/
 Bitmap rows use `#` for ink and spaces for empty pixels. A glyph file is
 self-contained; there is no separate shape file or shape reference.
 
+## Pages / coverage set
+
+The character coverage set is generated from `data/pages` with the same
+combine logic as PebbleFontTool. Install the tool dependency once, then run
+from the repository root:
+
+```bash
+cd tool && bun install && cd ..
+bun run pages
+```
+
+This writes `build/pages.txt` and also updates `gui/assets/pages.txt` when the
+GUI project is present. The `data/pages`, `data/FREQUENCY` and Unifont source
+are kept under `tool/data/` so page changes can be rebuilt without external
+checkouts.
+
 ## PBF commands
 
 ```bash

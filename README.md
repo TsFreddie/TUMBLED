@@ -153,6 +153,12 @@ cd ..
 bun run pages            # writes build/pages.txt and gui/assets/pages.txt
 ```
 
+To regenerate the regional mapping from SC/TC/HC/J/K font files:
+
+```bash
+bun run regional -- SC.ttf TC.ttf HC.ttf J.ttf K.ttf
+```
+
 Useful flags:
 
 - `--region TC` / `--region TC,HC,J,K` builds specific regional glyph variants.
@@ -163,9 +169,12 @@ Useful flags:
 
 A native bitmap-font editor lives in [gui/](./gui/). It is written in Rust
 with egui on the wgpu renderer, browses the font projects under `fonts/`, shows
-each PebbleFontTool page with its coverage (`exists / total`), and edits glyph
-bitmaps directly. Thumbnails use integer pixel scaling with −/+ controls; the
-`refTop` guide is stored in each `font.json`.
+each PebbleFontTool page with its coverage (`exists / total`), switches between
+the regional sets `SC`/`TC`/`HC`/`J`/`K`, and edits glyph bitmaps directly.
+Thumbnails use integer pixel scaling with −/+ controls; the `refTop` guide is
+stored in each `font.json`. Source Han Sans regional fonts are bundled under
+`gui/assets/fonts/` for the fixed-screen phantom glyph in the editor (toggle
+with `P`; its state is kept in `gui/.state.json`).
 
 ```bash
 cd gui

@@ -5,6 +5,7 @@
   "scripts": {
     "build": "bun run ./build.js",
     "pages": "bun run ./tool/scripts/combine.ts",
+    "regional": "bun run ./tool/scripts/regional_mapping.ts",
     "typecheck": "bun check"
   },
   "devDependencies": {

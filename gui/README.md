@@ -35,9 +35,24 @@ cargo run -- --project TUMBLED_14 --glyph 20013
   to the codepoint set produced by `combine.ts` (`assets/pages.txt`), and shows
   its font coverage as `(exists / total)`. Click a character to open the bitmap
   editor; characters outside the combine set are omitted entirely.
+- **Regions**: switch between `SC`, `TC`, `HC`, `J` and `K` in the project
+  header or with the `1`–`5` keys while editing. `SC` is the base glyph set.
+  For mapped regional codepoints, a missing regional file falls back to the SC
+  bitmap but is marked orange and counted as missing; unmapped codepoints
+  simply use SC and are not counted as missing. Regions sharing a mapping
+  target share one editor and one file (for example `TC`/`HC` mapping to `TC`).
+  Regional glyphs save as `fonts/<project>/glyphs/<codepoint>-<suffix>.txt`.
 - **Glyph editor**: draw/erase pixels with the mouse, adjust `advance`, `top`
   and `left`, and save the glyph back to
-  `fonts/<project>/glyphs/<codepoint>.txt`.
+  `fonts/<project>/glyphs/<codepoint>.txt` or the selected regional variant.
+  Canvas zoom: wheel steps 2 px, Ctrl/Cmd steps 1 px, Shift steps 12 px;
+  middle-button drag pans.
+- **Source Han Sans phantom**: `assets/fonts/` bundles the SC/TC/HC/J/K
+  variable Source Han Sans faces. Press `P` (or use the checkbox) to toggle a
+  phantom glyph drawn at a fixed top-left screen position and fixed screen size
+  with the selected region's font; pan/zoom the bitmap canvas underneath to
+  compare. The
+  toggle state is remembered in `gui/.state.json` (not in `font.json`).
 - **Ref top**: stored as `refTop` in `fonts/<project>/font.json` and saved
   immediately when changed. The green guide line in the editor is drawn at
   that row; the red line is the font baseline.
@@ -51,3 +66,7 @@ is intended to cover and therefore the only characters that can be opened in
 the editor. After changing pages, run `bun run pages` from the repository root
 to rebuild `build/pages.txt` and sync `gui/assets/pages/` + `gui/assets/pages.txt`,
 then rebuild the editor with `cargo run --release`.
+
+Regional mappings are read from the repository root `regional_mapping.json` at
+startup. Generate it with `tool/scripts/regional_mapping.ts`; see
+[tool/README.md](../tool/README.md#regional-mapping).

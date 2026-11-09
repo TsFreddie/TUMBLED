@@ -29,10 +29,28 @@ cd tool && bun install && cd ..
 bun run pages
 ```
 
-This writes `build/pages.txt` and also updates `gui/assets/pages.txt` when the
-GUI project is present. The `data/pages`, `data/FREQUENCY` and Unifont source
-are kept under `tool/data/` so page changes can be rebuilt without external
-checkouts.
+This writes `build/pages.txt` and syncs `gui/assets/pages.txt` plus
+`gui/assets/pages/` when the GUI project is present. The `data/pages`,
+`data/FREQUENCY` and Unifont source are kept under `tool/data/` so page changes
+can be rebuilt without external checkouts.
+
+## Regional mapping
+
+The regional mapping is generated from font files in the order SC, TC, HC, J,
+K. It uses a fallback chain: TC is compared with SC; HC is compared with TC and
+then SC; J with HC, TC and SC; K with J, HC, TC and SC. A region equal to an
+earlier region maps to that region's resolved target, while equality with SC
+means no mapping.
+
+Run from the repository root (it reads `./build/pages.txt` and writes the
+root `./regional_mapping.json`):
+
+```bash
+bun run ./tool/scripts/regional_mapping.ts SC.ttf TC.ttf HC.ttf J.ttf K.ttf
+```
+
+For a face inside a TTC, append `#index` to the path (for example
+`NotoSansCJK-VF.ttc#2`). The result is written to `./regional_mapping.json`.
 
 ## PBF commands
 

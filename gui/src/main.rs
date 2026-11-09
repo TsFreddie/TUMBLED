@@ -1,13 +1,17 @@
 mod ignore;
 mod model;
 mod pages;
+mod regional;
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use model::{FontProject, Glyph, ProjectEntry, find_project_root, scan_projects};
 use pages::{Page, PageCategory, load_pages};
-use std::path::PathBuf;
+use regional::RegionalMapping;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 const ACCENT: Color32 = Color32::from_rgb(43, 108, 176);
 const GREEN: Color32 = Color32::from_rgb(38, 145, 84);
@@ -15,23 +19,46 @@ const ORANGE: Color32 = Color32::from_rgb(196, 124, 28);
 const RED: Color32 = Color32::from_rgb(190, 70, 70);
 const MUTED: Color32 = Color32::from_rgb(110, 116, 128);
 
+#[derive(Default, Serialize, Deserialize)]
+struct UiPrefs {
+    show_phantom: bool,
+}
+
 struct TumbledApp {
     root: PathBuf,
     projects: Vec<ProjectEntry>,
     pages: Vec<Page>,
     thumb_scale: u32,
+    regional: RegionalMapping,
+    region: String,
+    phantom_fonts: HashSet<String>,
+    show_phantom: bool,
     current: Option<FontProject>,
     current_page: usize,
     editor: Option<GlyphEditor>,
     status: String,
 }
 
-struct GlyphEditor {
-    codepoint: u32,
+#[derive(Clone)]
+struct EditorSnapshot {
     glyph: Glyph,
+    dirty: bool,
     zoom: f32,
     pan: Vec2,
     show_grid: bool,
+    show_phantom: bool,
+}
+
+struct GlyphEditor {
+    codepoint: u32,
+    region: String,
+    suffix: Option<String>,
+    glyph: Glyph,
+    states: HashMap<Option<String>, EditorSnapshot>,
+    zoom: f32,
+    pan: Vec2,
+    show_grid: bool,
+    show_phantom: bool,
     dirty: bool,
     drag_value: Option<bool>,
     last_cell: Option<(i32, i32)>,
@@ -39,17 +66,112 @@ struct GlyphEditor {
 }
 
 impl GlyphEditor {
-    fn new(codepoint: u32, glyph: Glyph) -> Self {
+    fn new(
+        codepoint: u32,
+        region: String,
+        suffix: Option<String>,
+        glyph: Glyph,
+        show_phantom: bool,
+    ) -> Self {
         Self {
             codepoint,
+            region,
+            suffix,
             glyph,
+            states: HashMap::new(),
             zoom: 20.0,
             pan: Vec2::new(24.0, 24.0),
             show_grid: true,
+            show_phantom,
             dirty: false,
             drag_value: None,
             last_cell: None,
             panning: false,
+        }
+    }
+
+    fn snapshot(&self) -> EditorSnapshot {
+        EditorSnapshot {
+            glyph: self.glyph.clone(),
+            dirty: self.dirty,
+            zoom: self.zoom,
+            pan: self.pan,
+            show_grid: self.show_grid,
+            show_phantom: self.show_phantom,
+        }
+    }
+
+    fn restore(&mut self, snapshot: EditorSnapshot) {
+        self.glyph = snapshot.glyph;
+        self.dirty = snapshot.dirty;
+        self.zoom = snapshot.zoom;
+        self.pan = snapshot.pan;
+        self.show_grid = snapshot.show_grid;
+        self.show_phantom = snapshot.show_phantom;
+        self.drag_value = None;
+        self.last_cell = None;
+        self.panning = false;
+    }
+
+    fn save_all_dirty(&mut self, project: &mut FontProject) -> Result<usize, String> {
+        let mut saved = 0;
+        let suffixes: Vec<Option<String>> = self.states.keys().cloned().collect();
+        for suffix in suffixes {
+            if let Some(snapshot) = self.states.get_mut(&suffix) {
+                if snapshot.dirty {
+                    project.save_glyph(
+                        self.codepoint,
+                        suffix.as_deref(),
+                        snapshot.glyph.clone(),
+                    )?;
+                    snapshot.dirty = false;
+                    saved += 1;
+                }
+            }
+        }
+        if self.dirty {
+            project.save_glyph(self.codepoint, self.suffix.as_deref(), self.glyph.clone())?;
+            self.dirty = false;
+            saved += 1;
+        }
+        Ok(saved)
+    }
+
+    /// Switch the editing region. Regions sharing the same mapping suffix share
+    /// one editor state; other suffixes keep their own unsaved state in memory.
+    fn switch_region(
+        &mut self,
+        new_region: &str,
+        project: &FontProject,
+        mapping: &RegionalMapping,
+    ) {
+        let new_suffix = mapping
+            .suffix_for(self.codepoint, new_region)
+            .map(str::to_owned);
+        if new_suffix == self.suffix {
+            self.region = new_region.to_owned();
+            return;
+        }
+
+        let old = self.snapshot();
+        self.states.insert(self.suffix.clone(), old);
+        let fallback = new_suffix
+            .as_deref()
+            .and_then(|suffix| project.regional_glyph(self.codepoint, suffix))
+            .or_else(|| project.glyph(self.codepoint))
+            .cloned()
+            .unwrap_or_else(|| Glyph::new_blank(project.default_advance));
+
+        self.suffix = new_suffix.clone();
+        self.region = new_region.to_owned();
+        if let Some(snapshot) = self.states.remove(&new_suffix) {
+            self.restore(snapshot);
+        } else {
+            self.glyph = fallback;
+            self.dirty = false;
+            self.drag_value = None;
+            self.last_cell = None;
+            self.panning = false;
         }
     }
 }
@@ -61,6 +183,14 @@ impl TumbledApp {
         let projects = scan_projects(&root);
         let catalog = load_pages();
         let pages = catalog.pages;
+        let regional =
+            RegionalMapping::load(&root.join("regional_mapping.json")).unwrap_or_else(|err| {
+                eprintln!("regional_mapping.json: {err}");
+                RegionalMapping::default()
+            });
+        let region = regional.base.clone();
+        let phantom_fonts = load_phantom_fonts(&cc.egui_ctx, &root);
+        let show_phantom = load_prefs(&root).show_phantom;
         let status = if projects.is_empty() {
             format!("在 {} 下没有找到字体项目", root.display())
         } else {
@@ -71,6 +201,10 @@ impl TumbledApp {
             projects,
             pages,
             thumb_scale: 2,
+            regional,
+            region,
+            phantom_fonts,
+            show_phantom,
             current: None,
             current_page: 0,
             editor: None,
@@ -91,14 +225,37 @@ impl TumbledApp {
     }
 
     fn open_glyph(&mut self, codepoint: u32) {
+        let region = self.region.clone();
+        let suffix = self
+            .regional
+            .suffix_for(codepoint, &region)
+            .map(str::to_owned);
         let Some(project) = &self.current else {
             return;
         };
-        let glyph = project
-            .glyph(codepoint)
+        let glyph = suffix
+            .as_deref()
+            .and_then(|suffix| project.regional_glyph(codepoint, suffix))
+            .or_else(|| project.glyph(codepoint))
             .cloned()
             .unwrap_or_else(|| Glyph::new_blank(project.default_advance));
-        self.editor = Some(GlyphEditor::new(codepoint, glyph));
+        self.editor = Some(GlyphEditor::new(
+            codepoint,
+            region,
+            suffix,
+            glyph,
+            self.show_phantom,
+        ));
+    }
+
+    fn page_coverage(&self, project: &FontProject, page: &Page) -> usize {
+        page.codepoints
+            .iter()
+            .filter(|codepoint| {
+                let suffix = self.regional.suffix_for(**codepoint, &self.region);
+                project.is_covered(**codepoint, suffix)
+            })
+            .count()
     }
 
     fn apply_cli(&mut self) {
@@ -115,11 +272,25 @@ impl TumbledApp {
                 }
             }
         }
+        if let Some(index) = args.iter().position(|arg| arg == "--region") {
+            if let Some(value) = args.get(index + 1) {
+                if ["SC", "TC", "HC", "J", "K"].contains(&value.as_str()) {
+                    self.region = value.clone();
+                }
+            }
+        }
         if let Some(index) = args.iter().position(|arg| arg == "--glyph") {
             if let Some(value) = args.get(index + 1) {
                 if let Ok(codepoint) = value.parse::<u32>() {
                     self.open_glyph(codepoint);
                 }
+            }
+        }
+        if args.iter().any(|arg| arg == "--phantom") {
+            self.show_phantom = true;
+            let _ = save_prefs(&self.root, &UiPrefs { show_phantom: true });
+            if let Some(editor) = &mut self.editor {
+                editor.show_phantom = true;
             }
         }
     }
@@ -223,6 +394,8 @@ impl TumbledApp {
         let mut go_home = false;
         let mut select_page: Option<usize> = None;
         let mut ref_message: Option<String> = None;
+        let mut new_region: Option<String> = None;
+        let current_region = self.region.clone();
 
         if let Some(project) = &mut self.current {
             egui::Panel::top("project_header").show(ui, |ui| {
@@ -254,9 +427,23 @@ impl TumbledApp {
                             Err(err) => format!("保存 refTop 失败：{err}"),
                         });
                     }
+                    ui.separator();
+                    ui.label("Region");
+                    for region in ["SC", "TC", "HC", "J", "K"] {
+                        if ui
+                            .selectable_label(current_region == region, region)
+                            .clicked()
+                        {
+                            new_region = Some(region.to_owned());
+                        }
+                    }
                 });
                 ui.add_space(4.0);
             });
+        }
+
+        if let Some(region) = new_region {
+            self.region = region;
         }
 
         if let Some(project) = &self.current {
@@ -287,7 +474,7 @@ impl TumbledApp {
                                     );
                                     last_category = Some(page.category);
                                 }
-                                let covered = project.coverage(page);
+                                let covered = self.page_coverage(project, page);
                                 let total = page.codepoints.len();
                                 let color = coverage_color(covered, total);
                                 let label = format!("{}   ({}/{})", page.title, covered, total);
@@ -333,7 +520,7 @@ impl TumbledApp {
             ui.label("没有 page");
             return;
         };
-        let covered = project.coverage(page);
+        let covered = self.page_coverage(project, page);
         let total = page.codepoints.len();
 
         ui.add_space(10.0);
@@ -347,6 +534,11 @@ impl TumbledApp {
                     .color(coverage_color(covered, total)),
             );
             ui.label(RichText::new(page.category.label()).small().color(MUTED));
+            ui.label(
+                RichText::new(format!("Region {}", self.region))
+                    .strong()
+                    .color(ACCENT),
+            );
             ui.separator();
             ui.label(RichText::new("缩略图").small().color(MUTED));
             if ui.button("−").clicked() {
@@ -401,8 +593,18 @@ impl TumbledApp {
                             let Some(&codepoint) = page.codepoints.get(index) else {
                                 break;
                             };
-                            let response =
-                                draw_char_cell(ui, project, codepoint, cell, thumb_scale_f);
+                            let suffix = self.regional.suffix_for(codepoint, &self.region);
+                            let (glyph, regional_missing) =
+                                project.display_glyph(codepoint, suffix);
+                            let response = draw_char_cell(
+                                ui,
+                                project,
+                                codepoint,
+                                glyph,
+                                regional_missing,
+                                cell,
+                                thumb_scale_f,
+                            );
                             if response.clicked() {
                                 open = Some(codepoint);
                             }
@@ -429,6 +631,28 @@ impl TumbledApp {
         let mut close = false;
         let mut save = false;
         let mut ref_message: Option<String> = None;
+        let mut phantom_changed = false;
+        let mut switch_region: Option<String> = None;
+        let region_key = ui.input(|i| {
+            [
+                (egui::Key::Num1, "SC"),
+                (egui::Key::Num2, "TC"),
+                (egui::Key::Num3, "HC"),
+                (egui::Key::Num4, "J"),
+                (egui::Key::Num5, "K"),
+            ]
+            .into_iter()
+            .find_map(|(key, region)| i.key_pressed(key).then_some(region))
+        });
+        if let Some(region) = region_key {
+            switch_region = Some(region.to_owned());
+        }
+        if let Some(region) = switch_region.take() {
+            editor.switch_region(&region, project, &self.regional);
+            self.region = editor.region.clone();
+        }
+        let mut editor_region = editor.region.clone();
+        let mut phantom_available = self.phantom_fonts.contains(&editor_region);
 
         egui::Panel::top("editor_header").show(ui, |ui| {
             ui.add_space(4.0);
@@ -443,6 +667,7 @@ impl TumbledApp {
                     char::from_u32(editor.codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
                 ));
                 ui.label(RichText::new(&project.name).color(MUTED));
+                ui.label(RichText::new(format!("Region {}", editor.region)).color(ACCENT));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(
@@ -456,6 +681,16 @@ impl TumbledApp {
                     }
                 });
             });
+            ui.label(
+                RichText::new(format!(
+                    "保存文件：fonts/{}/glyphs/{}",
+                    project.name,
+                    glyph_save_file(&editor)
+                ))
+                .monospace()
+                .small()
+                .color(MUTED),
+            );
             ui.add_space(4.0);
         });
 
@@ -474,6 +709,17 @@ impl TumbledApp {
                     .show(ui, |ui| {
                         ui.add_space(8.0);
                         ui.heading("Glyph");
+                        ui.horizontal(|ui| {
+                            ui.label("Region 1-5");
+                            for region in ["SC", "TC", "HC", "J", "K"] {
+                                if ui
+                                    .selectable_label(editor.region == region, region)
+                                    .clicked()
+                                {
+                                    switch_region = Some(region.to_owned());
+                                }
+                            }
+                        });
                         ui.label(
                             RichText::new(format!(
                                 "{}  ·  {}×{}",
@@ -545,8 +791,27 @@ impl TumbledApp {
 
                         ui.add_space(12.0);
                         ui.checkbox(&mut editor.show_grid, "显示网格");
+                        if phantom_available {
+                            if ui
+                                .checkbox(
+                                    &mut editor.show_phantom,
+                                    format!("显示 Source Han Sans 幻影 ({editor_region}) [P]"),
+                                )
+                                .changed()
+                            {
+                                phantom_changed = true;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "未找到 Source Han Sans {editor_region} 字体"
+                                ))
+                                .small()
+                                .color(RED),
+                            );
+                        }
                         ui.label(
-                            RichText::new(format!("缩放：{:.0} px / 像素", editor.zoom))
+                            RichText::new(format!("缩放：{:.1} px / 像素", editor.zoom))
                                 .small()
                                 .color(MUTED),
                         );
@@ -555,7 +820,11 @@ impl TumbledApp {
                                 editor.zoom = 20.0;
                                 editor.pan = Vec2::new(24.0, 24.0);
                             }
-                            ui.label(RichText::new("滚轮缩放 · 中键拖动").small().color(MUTED));
+                            ui.label(
+                                RichText::new("滚轮 2px · Ctrl 1px · Shift 12px · 中键拖动")
+                                    .small()
+                                    .color(MUTED),
+                            );
                         });
                         ui.add_space(12.0);
                         ui.label(
@@ -568,9 +837,16 @@ impl TumbledApp {
                     });
             });
 
+        if let Some(region) = switch_region.take() {
+            editor.switch_region(&region, project, &self.regional);
+            self.region = editor.region.clone();
+            editor_region = editor.region.clone();
+            phantom_available = self.phantom_fonts.contains(&editor_region);
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(8.0);
-            draw_editor_canvas(ui, project, &mut editor);
+            draw_editor_canvas(ui, project, &mut editor, &editor_region, phantom_available);
         });
 
         if let Some(message) = ref_message {
@@ -583,15 +859,38 @@ impl TumbledApp {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             close = true;
         }
+        if phantom_available && ui.input(|i| i.key_pressed(egui::Key::P)) {
+            editor.show_phantom = !editor.show_phantom;
+            phantom_changed = true;
+        }
+        if phantom_changed {
+            self.show_phantom = editor.show_phantom;
+            let _ = save_prefs(
+                &self.root,
+                &UiPrefs {
+                    show_phantom: self.show_phantom,
+                },
+            );
+        }
 
         if save {
-            match project.save_glyph(editor.codepoint, editor.glyph.clone()) {
+            match project.save_glyph(
+                editor.codepoint,
+                editor.suffix.as_deref(),
+                editor.glyph.clone(),
+            ) {
                 Ok(()) => {
                     editor.dirty = false;
                     editor.glyph.normalize();
                     self.status = format!(
-                        "已保存 fonts/{}/glyphs/{}.txt",
-                        project.name, editor.codepoint
+                        "已保存 fonts/{}/glyphs/{}{}.txt",
+                        project.name,
+                        editor.codepoint,
+                        editor
+                            .suffix
+                            .as_deref()
+                            .map(|suffix| format!("-{suffix}"))
+                            .unwrap_or_default()
                     );
                 }
                 Err(err) => self.status = format!("保存字形失败：{err}"),
@@ -599,20 +898,16 @@ impl TumbledApp {
         }
 
         if close {
-            if editor.dirty {
-                match project.save_glyph(editor.codepoint, editor.glyph.clone()) {
-                    Ok(()) => {
-                        editor.dirty = false;
-                        self.status = format!(
-                            "已保存 fonts/{}/glyphs/{}.txt",
-                            project.name, editor.codepoint
-                        );
+            match editor.save_all_dirty(project) {
+                Ok(saved) => {
+                    if saved > 0 {
+                        self.status = format!("已保存 {saved} 个字形");
                     }
-                    Err(err) => {
-                        self.status = format!("保存字形失败：{err}");
-                        self.editor = Some(editor);
-                        return;
-                    }
+                }
+                Err(err) => {
+                    self.status = format!("保存字形失败：{err}");
+                    self.editor = Some(editor);
+                    return;
                 }
             }
             self.editor = None;
@@ -635,6 +930,18 @@ impl eframe::App for TumbledApp {
     }
 }
 
+fn glyph_save_file(editor: &GlyphEditor) -> String {
+    format!(
+        "{}{}.txt",
+        editor.codepoint,
+        editor
+            .suffix
+            .as_deref()
+            .map(|suffix| format!("-{suffix}"))
+            .unwrap_or_default()
+    )
+}
+
 fn coverage_color(covered: usize, total: usize) -> Color32 {
     if total > 0 && covered == total {
         GREEN
@@ -649,14 +956,21 @@ fn draw_char_cell(
     ui: &mut egui::Ui,
     project: &FontProject,
     codepoint: u32,
+    glyph: Option<&Glyph>,
+    regional_missing: bool,
     size: f32,
     scale: f32,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let painter = ui.painter();
     let ppp = ui.ctx().pixels_per_point();
-    let color = if let Some(glyph) = project.glyph(codepoint) {
-        painter.rect_filled(rect, 4.0, Color32::WHITE);
+    let border = if let Some(glyph) = glyph {
+        let background = if regional_missing {
+            Color32::from_rgb(255, 243, 224)
+        } else {
+            Color32::WHITE
+        };
+        painter.rect_filled(rect, 4.0, background);
         paint_glyph_pixel_perfect(
             painter,
             rect.shrink(5.0 / ppp),
@@ -664,9 +978,24 @@ fn draw_char_cell(
             glyph,
             scale,
             ppp,
-            Color32::BLACK,
+            if regional_missing {
+                Color32::from_rgb(95, 75, 35)
+            } else {
+                Color32::BLACK
+            },
         );
-        Color32::from_rgb(220, 230, 220)
+        if regional_missing {
+            painter.text(
+                egui::pos2(rect.right() - 3.0, rect.top() + 1.0),
+                Align2::RIGHT_TOP,
+                "!",
+                FontId::proportional(size * 0.25),
+                ORANGE,
+            );
+            ORANGE
+        } else {
+            Color32::from_rgb(220, 230, 220)
+        }
     } else {
         painter.rect_filled(rect, 4.0, Color32::from_rgb(252, 240, 240));
         painter.text(
@@ -678,12 +1007,21 @@ fn draw_char_cell(
         );
         Color32::from_rgb(240, 220, 220)
     };
-    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, color), StrokeKind::Inside);
-    response.on_hover_text(format!(
-        "U+{:04X}  {}",
-        codepoint,
-        char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
-    ))
+    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    let title = if regional_missing {
+        format!(
+            "U+{:04X}  {} · 该地区字形缺失，当前显示 SC 版本",
+            codepoint,
+            char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
+        )
+    } else {
+        format!(
+            "U+{:04X}  {}",
+            codepoint,
+            char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
+        )
+    };
+    response.on_hover_text(title)
 }
 
 /// Snap a point to the physical pixel grid of the monitor. egui coordinates are
@@ -767,7 +1105,13 @@ fn paint_glyph_pixel_perfect(
     }
 }
 
-fn draw_editor_canvas(ui: &mut egui::Ui, project: &FontProject, editor: &mut GlyphEditor) {
+fn draw_editor_canvas(
+    ui: &mut egui::Ui,
+    project: &FontProject,
+    editor: &mut GlyphEditor,
+    region: &str,
+    phantom_available: bool,
+) {
     let units_h = (project.height + project.height / 2).max(1) as f32;
     let min_w = (project.default_advance + 8).max(project.height).max(16) as f32;
     let glyph_right = (editor.glyph.left + editor.glyph.width as i32 + 2).max(0) as f32;
@@ -792,11 +1136,41 @@ fn draw_editor_canvas(ui: &mut egui::Ui, project: &FontProject, editor: &mut Gly
     let ppp = ui.ctx().pixels_per_point();
     if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
         if rect.contains(pointer) {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                let step = if scroll > 0.0 { 1.0 } else { -1.0 };
+            // Read the raw wheel events so modifiers are not lost to egui's
+            // scroll-axis mapping (Shift becomes horizontal scroll and Ctrl
+            // becomes zoom in smooth_scroll_delta).
+            let mut wheel_delta = Vec2::ZERO;
+            let mut wheel_modifiers = ui.input(|i| i.modifiers);
+            ui.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::MouseWheel {
+                        delta, modifiers, ..
+                    } = event
+                    {
+                        wheel_delta = *delta;
+                        wheel_modifiers = *modifiers;
+                    }
+                }
+            });
+
+            let delta = if wheel_delta.y.abs() >= wheel_delta.x.abs() {
+                wheel_delta.y
+            } else {
+                wheel_delta.x
+            };
+            if delta != 0.0 {
+                // Integer steps only: Ctrl/Cmd is fine (1 px), Shift is fast,
+                // and the normal wheel is a middle step.
+                let step = if wheel_modifiers.shift {
+                    12.0
+                } else if wheel_modifiers.ctrl || wheel_modifiers.command {
+                    1.0
+                } else {
+                    2.0
+                };
+                let direction = delta.signum();
                 let old_zoom = editor.zoom;
-                let new_zoom = (old_zoom + step).clamp(6.0, 64.0).round();
+                let new_zoom = (old_zoom + step * direction).clamp(2.0, 128.0).round();
                 if new_zoom != old_zoom {
                     let old_cell = old_zoom / ppp;
                     let new_cell = new_zoom / ppp;
@@ -812,7 +1186,7 @@ fn draw_editor_canvas(ui: &mut egui::Ui, project: &FontProject, editor: &mut Gly
     painter.rect_filled(rect, 0.0, Color32::from_rgb(247, 247, 249));
 
     let cell = editor.zoom / ppp;
-    let origin = snap_to_pixel(rect.min + editor.pan, ppp);
+    let origin = rect.min + editor.pan;
     let origin_x = 2.0;
 
     if editor.show_grid {
@@ -896,6 +1270,24 @@ fn draw_editor_canvas(ui: &mut egui::Ui, project: &FontProject, editor: &mut Gly
         }
     }
 
+    if editor.show_phantom && phantom_available {
+        // This text is painted in screen space at a fixed viewport position;
+        // panning/zooming moves the bitmap underneath it, not the phantom.
+        // Phantom size is fixed in screen space too; canvas zoom must not
+        // scale it. 20 physical px per source pixel matches the default view.
+        let font_size = (project.height as f32 * 20.0 / ppp).max(8.0);
+        painter.text(
+            rect.left_top() + Vec2::new(20.0, 20.0),
+            Align2::LEFT_TOP,
+            char::from_u32(editor.codepoint).unwrap_or(char::REPLACEMENT_CHARACTER),
+            FontId::new(
+                font_size,
+                egui::FontFamily::Name(format!("source-han-{region}").into()),
+            ),
+            Color32::from_rgba_unmultiplied(35, 85, 210, 120),
+        );
+    }
+
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let hover_cell = pointer_pos.and_then(|pos| {
         if !rect.contains(pos) {
@@ -954,6 +1346,50 @@ fn draw_editor_canvas(ui: &mut egui::Ui, project: &FontProject, editor: &mut Gly
         editor.drag_value = None;
         editor.last_cell = None;
     }
+}
+
+fn load_prefs(root: &Path) -> UiPrefs {
+    let path = root.join("gui/.state.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_prefs(root: &Path, prefs: &UiPrefs) -> Result<(), String> {
+    let path = root.join("gui/.state.json");
+    let text = serde_json::to_string_pretty(prefs).map_err(|err| err.to_string())?;
+    std::fs::write(&path, format!("{text}\n")).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+fn load_phantom_fonts(ctx: &egui::Context, root: &Path) -> HashSet<String> {
+    let mut loaded = HashSet::new();
+    let fonts: [(&str, &str); 5] = [
+        ("SC", "SourceHanSansSC-VF.ttf"),
+        ("TC", "SourceHanSansTC-VF.ttf"),
+        ("HC", "SourceHanSansHC-VF.ttf"),
+        ("J", "SourceHanSansJ-VF.ttf"),
+        ("K", "SourceHanSansK-VF.ttf"),
+    ];
+    for (region, file) in fonts {
+        let path = root.join("gui/assets/fonts").join(file);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let name = format!("source-han-{region}");
+                ctx.add_font(egui::FontInsert::new(
+                    &name,
+                    egui::FontData::from_owned(bytes),
+                    vec![egui::InsertFontFamily {
+                        family: egui::FontFamily::Name(name.clone().into()),
+                        priority: egui::FontPriority::Highest,
+                    }],
+                ));
+                loaded.insert(region.to_owned());
+            }
+            Err(err) => eprintln!("phantom font {}: {err}", path.display()),
+        }
+    }
+    loaded
 }
 
 fn main() -> eframe::Result {

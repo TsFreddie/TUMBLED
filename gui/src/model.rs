@@ -1,4 +1,3 @@
-use crate::pages::Page;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -71,7 +70,7 @@ impl Glyph {
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = format!("{} {} {}\n", self.advance, self.top, self.left);
+        let mut out = format!("{} {} {}", self.advance, self.top, self.left);
         for y in 0..self.height {
             let mut line = String::with_capacity(self.width);
             for x in 0..self.width {
@@ -81,9 +80,10 @@ impl Glyph {
                     ' '
                 });
             }
-            out.push_str(line.trim_end());
             out.push('\n');
+            out.push_str(line.trim_end());
         }
+        // Match the existing glyph files: no trailing newline at EOF.
         out
     }
 
@@ -217,6 +217,8 @@ pub struct FontProject {
     pub wildcard_codepoint: u32,
     pub ref_top: i32,
     pub glyphs: BTreeMap<u32, Glyph>,
+    /// Glyphs stored as <codepoint>-<region suffix>.txt.
+    pub regional_glyphs: BTreeMap<(u32, String), Glyph>,
     pub default_advance: i32,
 }
 
@@ -250,6 +252,7 @@ impl FontProject {
             .unwrap_or(0) as i32;
 
         let mut glyphs = BTreeMap::new();
+        let mut regional_glyphs = BTreeMap::new();
         let glyph_dir = dir.join("glyphs");
         if glyph_dir.is_dir() {
             let entries = fs::read_dir(&glyph_dir)
@@ -263,12 +266,21 @@ impl FontProject {
                 let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
                     continue;
                 };
-                let Ok(codepoint) = stem.parse::<u32>() else {
+                let mut parts = stem.splitn(2, '-');
+                let Some(codepoint_text) = parts.next() else {
                     continue;
                 };
+                let Ok(codepoint) = codepoint_text.parse::<u32>() else {
+                    continue;
+                };
+                let suffix = parts.next();
                 match Glyph::from_file(&path) {
                     Ok(glyph) => {
-                        glyphs.insert(codepoint, glyph);
+                        if let Some(suffix) = suffix {
+                            regional_glyphs.insert((codepoint, suffix.to_owned()), glyph);
+                        } else {
+                            glyphs.insert(codepoint, glyph);
+                        }
                     }
                     Err(err) => eprintln!("Skipping {err}"),
                 }
@@ -283,6 +295,7 @@ impl FontProject {
             wildcard_codepoint,
             ref_top,
             glyphs,
+            regional_glyphs,
             default_advance,
         })
     }
@@ -291,29 +304,72 @@ impl FontProject {
         self.glyphs.get(&codepoint)
     }
 
+    pub fn regional_glyph(&self, codepoint: u32, suffix: &str) -> Option<&Glyph> {
+        self.regional_glyphs.get(&(codepoint, suffix.to_owned()))
+    }
+
     pub fn has_glyph(&self, codepoint: u32) -> bool {
         self.glyphs.contains_key(&codepoint)
     }
 
-    pub fn coverage(&self, page: &Page) -> usize {
-        page.codepoints
-            .iter()
-            .filter(|codepoint| self.has_glyph(**codepoint))
-            .count()
+    /// Resolve what to show for a region. A missing regional glyph falls back
+    /// to the SC glyph for display, and the returned flag marks that the
+    /// regional variant itself still needs to be supplied.
+    pub fn display_glyph(&self, codepoint: u32, suffix: Option<&str>) -> (Option<&Glyph>, bool) {
+        if let Some(suffix) = suffix {
+            if let Some(glyph) = self.regional_glyph(codepoint, suffix) {
+                (Some(glyph), false)
+            } else {
+                (self.glyph(codepoint), true)
+            }
+        } else {
+            (self.glyph(codepoint), false)
+        }
+    }
+
+    /// Whether the selected region has an actual glyph for this codepoint.
+    /// Unmapped codepoints fall back to the base glyph and are not regional
+    /// gaps; mapped codepoints need a regional file of their own.
+    pub fn is_covered(&self, codepoint: u32, suffix: Option<&str>) -> bool {
+        if let Some(suffix) = suffix {
+            self.regional_glyphs
+                .contains_key(&(codepoint, suffix.to_owned()))
+        } else {
+            self.has_glyph(codepoint)
+        }
     }
 
     pub fn glyph_path(&self, codepoint: u32) -> PathBuf {
         self.dir.join("glyphs").join(format!("{codepoint}.txt"))
     }
 
-    pub fn save_glyph(&mut self, codepoint: u32, mut glyph: Glyph) -> Result<(), String> {
+    pub fn regional_glyph_path(&self, codepoint: u32, suffix: &str) -> PathBuf {
+        self.dir
+            .join("glyphs")
+            .join(format!("{codepoint}-{suffix}.txt"))
+    }
+
+    pub fn save_glyph(
+        &mut self,
+        codepoint: u32,
+        suffix: Option<&str>,
+        mut glyph: Glyph,
+    ) -> Result<(), String> {
         glyph.normalize();
-        let path = self.glyph_path(codepoint);
+        let path = match suffix {
+            Some(suffix) => self.regional_glyph_path(codepoint, suffix),
+            None => self.glyph_path(codepoint),
+        };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
         }
         fs::write(&path, glyph.to_text()).map_err(|err| format!("{}: {err}", path.display()))?;
-        self.glyphs.insert(codepoint, glyph);
+        if let Some(suffix) = suffix {
+            self.regional_glyphs
+                .insert((codepoint, suffix.to_owned()), glyph);
+        } else {
+            self.glyphs.insert(codepoint, glyph);
+        }
         Ok(())
     }
 

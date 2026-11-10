@@ -78,11 +78,19 @@ struct TumbledApp {
 }
 
 #[derive(Clone)]
+struct HistorySnapshot {
+    glyph: Glyph,
+    dirty: bool,
+}
+
+#[derive(Clone)]
 struct EditorSnapshot {
     glyph: Glyph,
     dirty: bool,
     show_grid: bool,
     show_phantom: bool,
+    undo_stack: Vec<HistorySnapshot>,
+    redo_stack: Vec<HistorySnapshot>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -217,6 +225,8 @@ struct GlyphEditor {
     drag_value: Option<bool>,
     last_cell: Option<(i32, i32)>,
     panning: bool,
+    undo_stack: Vec<HistorySnapshot>,
+    redo_stack: Vec<HistorySnapshot>,
 }
 
 impl GlyphEditor {
@@ -242,6 +252,8 @@ impl GlyphEditor {
             drag_value: None,
             last_cell: None,
             panning: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
@@ -251,6 +263,8 @@ impl GlyphEditor {
             dirty: self.dirty,
             show_grid: self.show_grid,
             show_phantom: self.show_phantom,
+            undo_stack: self.undo_stack.clone(),
+            redo_stack: self.redo_stack.clone(),
         }
     }
 
@@ -259,9 +273,74 @@ impl GlyphEditor {
         self.dirty = snapshot.dirty;
         self.show_grid = snapshot.show_grid;
         self.show_phantom = snapshot.show_phantom;
+        self.undo_stack = snapshot.undo_stack;
+        self.redo_stack = snapshot.redo_stack;
         self.drag_value = None;
         self.last_cell = None;
         self.panning = false;
+    }
+
+    fn history_snapshot(&self) -> HistorySnapshot {
+        HistorySnapshot {
+            glyph: self.glyph.clone(),
+            dirty: self.dirty,
+        }
+    }
+
+    /// Record the state before one user edit. Consecutive identical snapshots
+    /// are dropped and history is capped so a long drawing session stays small.
+    fn push_history(&mut self, snapshot: HistorySnapshot) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|last| last.glyph == snapshot.glyph && last.dirty == snapshot.dirty)
+        {
+            return;
+        }
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > 200 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn record_history(&mut self) {
+        let snapshot = self.history_snapshot();
+        self.push_history(snapshot);
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.history_snapshot());
+        self.glyph = previous.glyph;
+        self.dirty = previous.dirty;
+        self.drag_value = None;
+        self.last_cell = None;
+        self.panning = false;
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.history_snapshot());
+        self.glyph = next.glyph;
+        self.dirty = next.dirty;
+        self.drag_value = None;
+        self.last_cell = None;
+        self.panning = false;
+        true
     }
 
     fn save_all_dirty(&mut self, project: &mut FontProject) -> Result<usize, String> {
@@ -324,6 +403,8 @@ impl GlyphEditor {
             self.drag_value = None;
             self.last_cell = None;
             self.panning = false;
+            self.undo_stack.clear();
+            self.redo_stack.clear();
         }
     }
 }
@@ -1214,6 +1295,25 @@ impl TumbledApp {
                             ))
                             .color(MUTED),
                         );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(editor.can_undo(), egui::Button::new("撤销"))
+                                .clicked()
+                            {
+                                if editor.undo() {
+                                    self.status = "已撤销".to_owned();
+                                }
+                            }
+                            if ui
+                                .add_enabled(editor.can_redo(), egui::Button::new("重做"))
+                                .clicked()
+                            {
+                                if editor.redo() {
+                                    self.status = "已重做".to_owned();
+                                }
+                            }
+                            ui.label(RichText::new("Ctrl+Z / Ctrl+Shift+Z").small().color(MUTED));
+                        });
                         if let Some(value) =
                             self.regional.value_for(editor.codepoint, &editor.region)
                         {
@@ -1339,6 +1439,7 @@ impl TumbledApp {
                             .spacing([12.0, 8.0])
                             .show(ui, |ui| {
                                 ui.label("Advance");
+                                let before_advance = editor.history_snapshot();
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut editor.glyph.advance)
@@ -1347,10 +1448,12 @@ impl TumbledApp {
                                     )
                                     .changed()
                                 {
+                                    editor.push_history(before_advance);
                                     editor.dirty = true;
                                 }
                                 ui.end_row();
                                 ui.label("Top");
+                                let before_top = editor.history_snapshot();
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut editor.glyph.top)
@@ -1359,10 +1462,12 @@ impl TumbledApp {
                                     )
                                     .changed()
                                 {
+                                    editor.push_history(before_top);
                                     editor.dirty = true;
                                 }
                                 ui.end_row();
                                 ui.label("Left");
+                                let before_left = editor.history_snapshot();
                                 if ui
                                     .add(
                                         egui::DragValue::new(&mut editor.glyph.left)
@@ -1371,6 +1476,7 @@ impl TumbledApp {
                                     )
                                     .changed()
                                 {
+                                    editor.push_history(before_left);
                                     editor.dirty = true;
                                 }
                                 ui.end_row();
@@ -1482,6 +1588,7 @@ impl TumbledApp {
 
         if !modal_open {
             let command = ui.input(|i| i.modifiers.command);
+            let shift = ui.input(|i| i.modifiers.shift);
             let mut copy_event = false;
             let mut paste_text: Option<String> = None;
             ui.input(|input| {
@@ -1510,6 +1617,7 @@ impl TumbledApp {
                     .and_then(|text| Glyph::from_text(text).ok())
                     .or_else(|| self.glyph_clipboard.clone());
                 if let Some(glyph) = glyph {
+                    editor.record_history();
                     editor.glyph = glyph;
                     editor.glyph.normalize();
                     editor.dirty = true;
@@ -1530,6 +1638,7 @@ impl TumbledApp {
                     .iter()
                     .find(|(source, _)| Some(source) == active_source.as_ref())
                 {
+                    editor.record_history();
                     editor.glyph = glyph.clone();
                     editor.glyph.normalize();
                     editor.dirty = true;
@@ -1556,6 +1665,7 @@ impl TumbledApp {
             {
                 if let Some(pair) = &active_replacement {
                     if let Some(applied) = apply_pair(&editor.glyph, pair) {
+                        editor.record_history();
                         editor.glyph = applied.glyph;
                         editor.dirty = true;
                         self.status = format!(
@@ -1573,6 +1683,22 @@ impl TumbledApp {
                     }
                 } else {
                     self.status = "没有替换对，请在字体页面创建".to_owned();
+                }
+            }
+            if command
+                && !ui.ctx().egui_wants_keyboard_input()
+                && ui.input(|i| i.key_pressed(egui::Key::Z))
+            {
+                if shift {
+                    if editor.redo() {
+                        self.status = "已重做".to_owned();
+                    } else {
+                        self.status = "没有可重做的操作".to_owned();
+                    }
+                } else if editor.undo() {
+                    self.status = "已撤销".to_owned();
+                } else {
+                    self.status = "没有可撤销的操作".to_owned();
                 }
             }
             if !command && ui.input(|i| i.key_pressed(egui::Key::Z)) {
@@ -2478,6 +2604,7 @@ fn draw_editor_canvas(
                 && (x as f32) < units_w
                 && (y as f32) < units_h
             {
+                editor.record_history();
                 let value = if secondary_pressed {
                     false
                 } else {
@@ -3004,5 +3131,22 @@ mod replacement_batch_tests {
         assert_eq!(pattern.width(), 2);
         assert_eq!(pattern.height(), 2);
         assert_eq!(pattern.rows, vec!["--".to_owned(), "##".to_owned()]);
+    }
+
+    #[test]
+    fn undo_redo_round_trips_glyph_and_dirty() {
+        let mut editor =
+            GlyphEditor::new(0x4E00, "SC".to_owned(), None, Glyph::new_blank(16), false);
+        editor.record_history();
+        editor.glyph.set_pixel(1, 1, true);
+        editor.dirty = true;
+        assert!(editor.can_undo());
+        assert!(editor.undo());
+        assert_eq!(editor.glyph.width, 0);
+        assert!(!editor.dirty);
+        assert!(editor.can_redo());
+        assert!(editor.redo());
+        assert!(editor.glyph.get_pixel(1, 1));
+        assert!(editor.dirty);
     }
 }

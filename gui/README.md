@@ -60,6 +60,9 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
   is running; leaving and reopening the editor restores them (they are not
   persisted to disk). `Ctrl+C` copies the whole current glyph and `Ctrl+V`
   replaces the whole current glyph, so a glyph can be pasted across regions.
+  `Ctrl+Z` undoes and `Ctrl+Shift+Z` redoes glyph edits (pixel strokes,
+  metrics, paste, candidate replacement, and `T` replacement); history is kept
+  per regional variant while the editor is open.
 - **Candidate glyphs**: if `cands/<project>/<source>/<suffix>/<codepoint>.txt`
   exists, the right sidebar shows the current glyph and the candidate side by
   side. Press `C` to replace the current editing buffer with the selected

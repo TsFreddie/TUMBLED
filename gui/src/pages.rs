@@ -7,6 +7,7 @@ static TARGET_PAGES: &str = include_str!("../assets/pages.txt");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum PageCategory {
+    All,
     Standards,
     Extra,
     Others,
@@ -15,6 +16,7 @@ pub enum PageCategory {
 impl PageCategory {
     pub fn label(self) -> &'static str {
         match self {
+            Self::All => "总页 / All",
             Self::Standards => "标准 / Standards",
             Self::Extra => "扩展 / Extra",
             Self::Others => "其他 / Others",
@@ -101,6 +103,27 @@ pub fn load_pages() -> PageCatalog {
             });
         }
     }
+
+    // A synthetic all-characters page, deduplicated across every page above.
+    // Keep it sorted by codepoint so the combined view is predictable.
+    let mut all = Vec::new();
+    let mut seen = HashSet::new();
+    for page in &pages {
+        for &codepoint in &page.codepoints {
+            if seen.insert(codepoint) {
+                all.push(codepoint);
+            }
+        }
+    }
+    all.sort_unstable();
+    pages.insert(
+        0,
+        Page {
+            category: PageCategory::All,
+            title: "总页".to_owned(),
+            codepoints: all,
+        },
+    );
 
     pages.sort_by(|a, b| {
         a.category

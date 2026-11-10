@@ -34,8 +34,10 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
 - **Home**: choose one of the font projects discovered under `fonts/`.
 - **Project page**: lists every page from PebbleFontTool's `data/pages`, filtered
   to the codepoint set produced by `combine.ts` (`assets/pages.txt`), and shows
-  its font coverage as `(exists / total)`. Click a character to open the bitmap
-  editor; characters outside the combine set are omitted entirely.
+  its font coverage as `(exists / total)`. A synthetic `总页` at the top shows
+  every character across all pages, deduplicated and sorted by codepoint.
+  Click a character to open the bitmap editor; characters outside the combine
+  set are omitted entirely.
 - **Regions**: switch between `SC`, `TC`, `HC`, `J` and `K` in the project
   header or with the `1`–`5` keys on the project page or while editing. `SC`
   is the base glyph set.

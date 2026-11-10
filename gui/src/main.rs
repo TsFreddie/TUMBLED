@@ -16,7 +16,7 @@ use regional::RegionalMapping;
 use replacement::{CellState, Pattern, ReplacementPair, apply_pair, match_count};
 use scripts::ScriptStore;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const ACCENT: Color32 = Color32::from_rgb(43, 108, 176);
@@ -25,6 +25,7 @@ const ORANGE: Color32 = Color32::from_rgb(196, 124, 28);
 const RED: Color32 = Color32::from_rgb(190, 70, 70);
 const MUTED: Color32 = Color32::from_rgb(110, 116, 128);
 const SCRIPT_MARK: Color32 = Color32::from_rgb(105, 88, 190);
+const BOOKMARK: Color32 = Color32::from_rgb(196, 148, 30);
 
 #[derive(Default, Serialize, Deserialize)]
 struct UiPrefs {
@@ -34,12 +35,21 @@ struct UiPrefs {
     replacements: HashMap<String, Vec<ReplacementPair>>,
     #[serde(default)]
     active_replacements: HashMap<String, usize>,
+    #[serde(default)]
+    bookmarks: HashMap<String, BTreeSet<u32>>,
 }
 
 #[derive(Clone)]
 struct EditorView {
     zoom: f32,
     pan: Vec2,
+}
+
+#[derive(Clone, Debug)]
+struct LastGlyph {
+    project: String,
+    page: usize,
+    codepoint: u32,
 }
 
 impl Default for EditorView {
@@ -68,8 +78,11 @@ struct TumbledApp {
     script_page_marks: HashMap<(String, String, usize), HashSet<u32>>,
     glyph_clipboard: Option<Glyph>,
     editor_views: HashMap<String, EditorView>,
+    last_glyph: Option<LastGlyph>,
     replacements: HashMap<String, Vec<ReplacementPair>>,
     active_replacements: HashMap<String, usize>,
+    bookmarks: HashMap<String, BTreeSet<u32>>,
+    only_bookmarks: bool,
     replacement_dialog: Option<ReplacementDialog>,
     batch_confirm: Option<BatchConfirm>,
     current_page: usize,
@@ -432,6 +445,7 @@ impl TumbledApp {
         }
         let replacements = prefs.replacements;
         let active_replacements = prefs.active_replacements;
+        let bookmarks = prefs.bookmarks;
         let status = if projects.is_empty() {
             format!("在 {} 下没有找到字体项目", root.display())
         } else {
@@ -455,8 +469,11 @@ impl TumbledApp {
             script_page_marks: HashMap::new(),
             glyph_clipboard: None,
             editor_views: HashMap::new(),
+            last_glyph: None,
             replacements,
             active_replacements,
+            bookmarks,
+            only_bookmarks: false,
             replacement_dialog: None,
             batch_confirm: None,
             current_page: 0,
@@ -477,6 +494,7 @@ impl TumbledApp {
                 );
                 self.current = Some(project);
                 self.current_page = 0;
+                self.only_bookmarks = false;
                 self.editor = None;
                 self.script_page_marks.clear();
             }
@@ -508,6 +526,11 @@ impl TumbledApp {
         editor.zoom = view.zoom;
         editor.pan = view.pan;
         self.editor = Some(editor);
+        self.last_glyph = Some(LastGlyph {
+            project: project.name.clone(),
+            page: self.current_page,
+            codepoint,
+        });
     }
 
     fn save_ui_prefs(&self) -> Result<(), String> {
@@ -517,6 +540,7 @@ impl TumbledApp {
                 show_phantom: self.show_phantom,
                 replacements: self.replacements.clone(),
                 active_replacements: self.active_replacements.clone(),
+                bookmarks: self.bookmarks.clone(),
             },
         )
     }
@@ -987,6 +1011,17 @@ impl TumbledApp {
         };
         let covered = self.page_coverage(project, page);
         let total = page.codepoints.len();
+        let bookmarks = self
+            .bookmarks
+            .get(&project.name)
+            .cloned()
+            .unwrap_or_default();
+        let page_bookmark_count = page
+            .codepoints
+            .iter()
+            .filter(|codepoint| bookmarks.contains(codepoint))
+            .count();
+        let mut only_bookmarks = self.only_bookmarks;
         let script_for_page = self.active_script.clone();
         let mut visible_codepoints = page.codepoints.clone();
         if self.only_marked {
@@ -1020,6 +1055,9 @@ impl TumbledApp {
                     .collect();
             }
         }
+        if only_bookmarks {
+            visible_codepoints.retain(|codepoint| bookmarks.contains(codepoint));
+        }
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -1051,6 +1089,17 @@ impl TumbledApp {
                         .color(SCRIPT_MARK),
                 );
             }
+            ui.checkbox(
+                &mut only_bookmarks,
+                format!("只看书签 ({page_bookmark_count})"),
+            );
+            if only_bookmarks {
+                ui.label(
+                    RichText::new(format!("书签 {}/{}", visible_codepoints.len(), total))
+                        .small()
+                        .color(ACCENT),
+                );
+            }
             ui.separator();
             ui.label(RichText::new("缩略图").small().color(MUTED));
             if ui.button("−").clicked() {
@@ -1065,6 +1114,7 @@ impl TumbledApp {
                 thumb_scale = (thumb_scale + 1).min(8);
             }
         });
+        self.only_bookmarks = only_bookmarks;
         ui.label(
             RichText::new(format!(
                 "U+{:04X} 起 · 点击任意字符进入点阵编辑器",
@@ -1084,6 +1134,10 @@ impl TumbledApp {
             ui.label("当前脚本没有标记任何字符。");
             return;
         }
+        if only_bookmarks && visible_codepoints.is_empty() {
+            ui.label("当前 page 没有书签。");
+            return;
+        }
 
         let ppp = ui.ctx().pixels_per_point();
         let thumb_scale_f = thumb_scale as f32;
@@ -1096,6 +1150,11 @@ impl TumbledApp {
         let available = ui.available_width().max(cell + gap);
         let columns = (((available + gap) / (cell + gap)).floor() as usize).max(1);
         let rows = visible_codepoints.len().div_ceil(columns);
+        let last_codepoint = self
+            .last_glyph
+            .as_ref()
+            .filter(|last| last.project == project.name && last.page == self.current_page)
+            .map(|last| last.codepoint);
         let mut open: Option<u32> = None;
         let scripts = &self.scripts;
         let regional = &self.regional;
@@ -1127,6 +1186,7 @@ impl TumbledApp {
                             } else {
                                 false
                             };
+                            let bookmarked = bookmarks.contains(&codepoint);
                             let response = draw_char_cell(
                                 ui,
                                 project,
@@ -1134,6 +1194,8 @@ impl TumbledApp {
                                 glyph,
                                 regional_missing,
                                 marked,
+                                last_codepoint == Some(codepoint),
+                                bookmarked,
                                 cell,
                                 thumb_scale_f,
                             );
@@ -1171,6 +1233,11 @@ impl TumbledApp {
         let initial_replacement = selected_replacement;
         let mut active_replacement = replacement_pairs.get(selected_replacement).cloned();
         let mut open_pair_editor = false;
+        let mut bookmark_toggle = false;
+        let bookmarked = self
+            .bookmarks
+            .get(&project_name)
+            .is_some_and(|set| set.contains(&editor.codepoint));
         let modal_open = self.replacement_dialog.is_some() || self.batch_confirm.is_some();
         let Some(project) = self.current.as_mut() else {
             self.editor = Some(editor);
@@ -1363,6 +1430,16 @@ impl TumbledApp {
                         } else {
                             ui.label(RichText::new("T：没有可应用的替换对").small().color(MUTED));
                         }
+                        if ui
+                            .button(if bookmarked {
+                                "★ 已在书签"
+                            } else {
+                                "☆ 加入书签"
+                            })
+                            .clicked()
+                        {
+                            bookmark_toggle = true;
+                        }
                         if editor.suffix.is_some() && !candidate_options.is_empty() {
                             ui.add_space(8.0);
                             ui.separator();
@@ -1404,6 +1481,8 @@ impl TumbledApp {
                                         Some(&editor.glyph),
                                         false,
                                         false,
+                                        false,
+                                        false,
                                         76.0,
                                         3.0,
                                     );
@@ -1416,6 +1495,8 @@ impl TumbledApp {
                                             project,
                                             editor.codepoint,
                                             Some(glyph),
+                                            false,
+                                            false,
                                             false,
                                             false,
                                             76.0,
@@ -1550,6 +1631,16 @@ impl TumbledApp {
             self.active_replacements
                 .insert(project_name.clone(), selected_replacement);
             active_replacement = replacement_pairs.get(selected_replacement).cloned();
+            prefs_dirty = true;
+        }
+        if bookmark_toggle {
+            let set = self.bookmarks.entry(project_name.clone()).or_default();
+            if set.remove(&editor.codepoint) {
+                self.status = format!("已移除书签：U+{:04X}", editor.codepoint);
+            } else {
+                set.insert(editor.codepoint);
+                self.status = format!("已加入书签：U+{:04X}", editor.codepoint);
+            }
             prefs_dirty = true;
         }
         if let Some(region) = switch_region.take() {
@@ -2205,6 +2296,8 @@ fn draw_char_cell(
     glyph: Option<&Glyph>,
     regional_missing: bool,
     marked: bool,
+    last_edited: bool,
+    bookmarked: bool,
     size: f32,
     scale: f32,
 ) -> egui::Response {
@@ -2214,6 +2307,10 @@ fn draw_char_cell(
     let border = if let Some(glyph) = glyph {
         let background = if regional_missing {
             Color32::from_rgb(255, 243, 224)
+        } else if last_edited {
+            Color32::from_rgb(230, 242, 255)
+        } else if bookmarked {
+            Color32::from_rgb(255, 248, 222)
         } else if marked {
             Color32::from_rgb(238, 235, 255)
         } else {
@@ -2249,7 +2346,27 @@ fn draw_char_cell(
                 ORANGE,
             );
         }
-        if marked {
+        if last_edited {
+            painter.circle_filled(
+                egui::pos2(rect.right() - 6.0, rect.bottom() - 6.0),
+                3.0,
+                ACCENT,
+            );
+        }
+        if bookmarked {
+            painter.text(
+                egui::pos2(rect.left() + 4.0, rect.bottom() - 1.0),
+                Align2::LEFT_BOTTOM,
+                "★",
+                FontId::proportional(size * 0.24),
+                BOOKMARK,
+            );
+        }
+        if last_edited {
+            ACCENT
+        } else if bookmarked {
+            BOOKMARK
+        } else if marked {
             SCRIPT_MARK
         } else if regional_missing {
             ORANGE
@@ -2257,7 +2374,15 @@ fn draw_char_cell(
             Color32::from_rgb(220, 230, 220)
         }
     } else {
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(252, 240, 240));
+        painter.rect_filled(
+            rect,
+            4.0,
+            if last_edited {
+                Color32::from_rgb(230, 242, 255)
+            } else {
+                Color32::from_rgb(252, 240, 240)
+            },
+        );
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
@@ -2265,9 +2390,34 @@ fn draw_char_cell(
             FontId::proportional(size * 0.45),
             Color32::from_rgb(190, 170, 170),
         );
-        Color32::from_rgb(240, 220, 220)
+        if bookmarked {
+            painter.text(
+                egui::pos2(rect.left() + 4.0, rect.bottom() - 1.0),
+                Align2::LEFT_BOTTOM,
+                "★",
+                FontId::proportional(size * 0.24),
+                BOOKMARK,
+            );
+        }
+        if last_edited {
+            painter.circle_filled(
+                egui::pos2(rect.right() - 6.0, rect.bottom() - 6.0),
+                3.0,
+                ACCENT,
+            );
+            ACCENT
+        } else if bookmarked {
+            BOOKMARK
+        } else {
+            Color32::from_rgb(240, 220, 220)
+        }
     };
-    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(if last_edited { 2.0 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
     let mut title = if regional_missing {
         format!(
             "U+{:04X}  {} · 该地区字形缺失，当前显示 SC 版本",
@@ -2283,6 +2433,12 @@ fn draw_char_cell(
     };
     if marked {
         title.push_str(" · 脚本标记");
+    }
+    if last_edited {
+        title.push_str(" · 上次编辑");
+    }
+    if bookmarked {
+        title.push_str(" · 书签");
     }
     response.on_hover_text(title)
 }

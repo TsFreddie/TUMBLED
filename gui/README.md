@@ -37,7 +37,14 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
   its font coverage as `(exists / total)`. A synthetic `总页` at the top shows
   every character across all pages, deduplicated and sorted by codepoint.
   Click a character to open the bitmap editor; characters outside the combine
-  set are omitted entirely.
+  set are omitted entirely. The last opened glyph is highlighted with a blue
+  border/dot when returning from the editor; the page keeps its existing scroll
+  position.
+- **Bookmarks**: use the editor's `☆ 加入书签` button to bookmark the current
+  glyph. Bookmarked cells show a gold star; the page header's `只看书签`
+  checkbox filters the current page to bookmarks (use `总页` to see all
+  bookmarks in the project). Bookmarks live in the ignored
+  `gui/.state.json`, keyed by font project.
 - **Regions**: switch between `SC`, `TC`, `HC`, `J` and `K` in the project
   header or with the `1`–`5` keys on the project page or while editing. `SC`
   is the base glyph set.

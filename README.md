@@ -186,7 +186,8 @@ in a modal with three-state pixel patterns, can copy a selected region of the
 current glyph as a starting pattern, and can be applied to every glyph in a
 project or to the current editor buffer with `T`; they are stored in the
 ignored `gui/.state.json`, not in the font files. Glyph edits support
-`Ctrl+Z` / `Ctrl+Shift+Z` undo and redo.
+`Ctrl+Z` / `Ctrl+Shift+Z` undo and redo; bookmarks are also kept in
+`gui/.state.json` and can be filtered with `只看书签`.
 
 ```bash
 cd gui

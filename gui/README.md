@@ -36,14 +36,19 @@ cargo run -- --project TUMBLED_14 --glyph 20013
   its font coverage as `(exists / total)`. Click a character to open the bitmap
   editor; characters outside the combine set are omitted entirely.
 - **Regions**: switch between `SC`, `TC`, `HC`, `J` and `K` in the project
-  header or with the `1`–`5` keys while editing. `SC` is the base glyph set.
+  header or with the `1`–`5` keys on the project page or while editing. `SC`
+  is the base glyph set.
   For mapped regional codepoints, a missing regional file falls back to the SC
   bitmap but is marked orange and counted as missing; unmapped codepoints
   simply use SC and are not counted as missing. Regions sharing a mapping
   target share one editor and one file (for example `TC`/`HC` mapping to `TC`).
   Regional glyphs save as `fonts/<project>/glyphs/<codepoint>-<suffix>.txt`.
   Switching regions keeps the same canvas zoom and pan; those are shared by
-  all regions of the current glyph.
+  all regions of the current glyph. While editing a regional glyph, press `Z`
+  to toggle its mapping between a normal target and the weak `target-` form
+  (for example `J` ↔ `J-`; shared targets such as `TC`/`HC` toggle together).
+  A weak mapping is ignored for fonts 24px and smaller, but remains active for
+  28px and 36px.
 - **Glyph editor**: draw/erase pixels with the mouse, adjust `advance`, `top`
   and `left`, and save the glyph back to
   `fonts/<project>/glyphs/<codepoint>.txt` or the selected regional variant.

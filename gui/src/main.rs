@@ -146,7 +146,7 @@ impl GlyphEditor {
         mapping: &RegionalMapping,
     ) {
         let new_suffix = mapping
-            .suffix_for(self.codepoint, new_region)
+            .suffix_for(self.codepoint, new_region, project.height)
             .map(str::to_owned);
         if new_suffix == self.suffix {
             self.region = new_region.to_owned();
@@ -235,13 +235,13 @@ impl TumbledApp {
 
     fn open_glyph(&mut self, codepoint: u32) {
         let region = self.region.clone();
-        let suffix = self
-            .regional
-            .suffix_for(codepoint, &region)
-            .map(str::to_owned);
         let Some(project) = &self.current else {
             return;
         };
+        let suffix = self
+            .regional
+            .suffix_for(codepoint, &region, project.height)
+            .map(str::to_owned);
         let glyph = suffix
             .as_deref()
             .and_then(|suffix| project.regional_glyph(codepoint, suffix))
@@ -261,7 +261,9 @@ impl TumbledApp {
         page.codepoints
             .iter()
             .filter(|codepoint| {
-                let suffix = self.regional.suffix_for(**codepoint, &self.region);
+                let suffix = self
+                    .regional
+                    .suffix_for(**codepoint, &self.region, project.height);
                 project.is_covered(**codepoint, suffix)
             })
             .count()
@@ -404,6 +406,20 @@ impl TumbledApp {
         let mut select_page: Option<usize> = None;
         let mut ref_message: Option<String> = None;
         let mut new_region: Option<String> = None;
+        let region_key = ui.input(|i| {
+            [
+                (egui::Key::Num1, "SC"),
+                (egui::Key::Num2, "TC"),
+                (egui::Key::Num3, "HC"),
+                (egui::Key::Num4, "J"),
+                (egui::Key::Num5, "K"),
+            ]
+            .into_iter()
+            .find_map(|(key, region)| i.key_pressed(key).then_some(region))
+        });
+        if let Some(region) = region_key {
+            self.region = region.to_owned();
+        }
         let current_region = self.region.clone();
 
         if let Some(project) = &mut self.current {
@@ -602,7 +618,9 @@ impl TumbledApp {
                             let Some(&codepoint) = page.codepoints.get(index) else {
                                 break;
                             };
-                            let suffix = self.regional.suffix_for(codepoint, &self.region);
+                            let suffix =
+                                self.regional
+                                    .suffix_for(codepoint, &self.region, project.height);
                             let (glyph, regional_missing) =
                                 project.display_glyph(codepoint, suffix);
                             let response = draw_char_cell(
@@ -750,6 +768,15 @@ impl TumbledApp {
                             ))
                             .color(MUTED),
                         );
+                        if let Some(value) =
+                            self.regional.value_for(editor.codepoint, &editor.region)
+                        {
+                            ui.label(
+                                RichText::new(format!("mapping：{value}"))
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        }
                         if editor.suffix.is_some() && !candidate_options.is_empty() {
                             ui.add_space(8.0);
                             ui.separator();
@@ -953,18 +980,34 @@ impl TumbledApp {
         }
 
         let command = ui.input(|i| i.modifiers.command);
+        let mut copy_event = false;
+        let mut paste_text: Option<String> = None;
+        ui.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::Copy => copy_event = true,
+                    egui::Event::Paste(text) => paste_text = Some(text.clone()),
+                    _ => {}
+                }
+            }
+        });
         if command && ui.input(|i| i.key_pressed(egui::Key::S)) {
             save = true;
         }
-        if command && ui.input(|i| i.key_pressed(egui::Key::C)) {
+        if copy_event || (command && ui.input(|i| i.key_pressed(egui::Key::C))) {
             self.glyph_clipboard = Some(editor.glyph.clone());
+            ui.ctx().copy_text(editor.glyph.to_text());
             self.status = format!(
                 "已复制当前字形：U+{:04X} {}×{}",
                 editor.codepoint, editor.glyph.width, editor.glyph.height
             );
         }
-        if command && ui.input(|i| i.key_pressed(egui::Key::V)) {
-            if let Some(glyph) = self.glyph_clipboard.clone() {
+        if paste_text.is_some() || (command && ui.input(|i| i.key_pressed(egui::Key::V))) {
+            let glyph = paste_text
+                .as_deref()
+                .and_then(|text| Glyph::from_text(text).ok())
+                .or_else(|| self.glyph_clipboard.clone());
+            if let Some(glyph) = glyph {
                 editor.glyph = glyph;
                 editor.glyph.normalize();
                 editor.dirty = true;
@@ -1008,6 +1051,40 @@ impl TumbledApp {
                     show_phantom: self.show_phantom,
                 },
             );
+        }
+
+        if !command && ui.input(|i| i.key_pressed(egui::Key::Z)) {
+            let region = editor.region.clone();
+            if region == self.regional.base {
+                self.status = "SC 是基础字形，没有 regional mapping 可以切换".to_owned();
+            } else {
+                let old_mapping = self.regional.clone();
+                if let Some(new_value) = self.regional.toggle_weak(editor.codepoint, &region) {
+                    if let Err(err) = self.regional.save(&self.root.join("regional_mapping.json")) {
+                        self.regional = old_mapping;
+                        self.status = format!("保存 mapping 失败：{err}");
+                    } else {
+                        editor.switch_region(&region, project, &self.regional);
+                        self.region = editor.region.clone();
+                        candidate_options = self
+                            .candidates
+                            .find(editor.codepoint, editor.suffix.as_deref());
+                        if candidate_options.is_empty() {
+                            editor.candidate_source = None;
+                        } else if !candidate_options.iter().any(|(source, _)| {
+                            editor.candidate_source.as_deref() == Some(source.as_str())
+                        }) {
+                            editor.candidate_source = Some(candidate_options[0].0.clone());
+                        }
+                        self.status = format!(
+                            "mapping U+{:04X} {} -> {}",
+                            editor.codepoint, region, new_value
+                        );
+                    }
+                } else {
+                    self.status = format!("U+{:04X} 没有 {} 的 mapping", editor.codepoint, region);
+                }
+            }
         }
 
         if save {

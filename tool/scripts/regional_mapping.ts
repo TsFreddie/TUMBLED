@@ -133,6 +133,24 @@ for (let i = 0; i < REGIONS.length; i++) {
   shapes[region] = map;
 }
 
+// Preserve weak '-' markers edited by hand in the GUI. A regeneration only
+// changes the computed targets; it should not discard the review decisions.
+const existing: { variants?: Record<string, Record<string, string>> } | null = (() => {
+  try {
+    return JSON.parse(fs.readFileSync("./regional_mapping.json", "utf8"));
+  } catch {
+    return null;
+  }
+})();
+const weakTargets = new Set<string>();
+for (const [codepoint, regions] of Object.entries(existing?.variants ?? {})) {
+  for (const [region, target] of Object.entries(regions)) {
+    if (target.endsWith("-")) {
+      weakTargets.add(`${codepoint}:${region}:${target.slice(0, -1)}`);
+    }
+  }
+}
+
 const result: { base: string; variants: Record<string, Record<string, string>> } = {
   base: "SC",
   variants: {},
@@ -182,7 +200,14 @@ for (const character of characters) {
   }
 
   if (Object.keys(targets).length > 0) {
-    result.variants[codepoint] = targets;
+    const resolved: Record<string, string> = { ...targets };
+    for (const region of Object.keys(resolved)) {
+      const target = resolved[region]!;
+      if (weakTargets.has(`${codepoint}:${region}:${target}`)) {
+        resolved[region] = `${target}-`;
+      }
+    }
+    result.variants[codepoint] = resolved;
   }
 }
 

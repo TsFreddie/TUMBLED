@@ -1,8 +1,10 @@
+mod candidates;
 mod ignore;
 mod model;
 mod pages;
 mod regional;
 
+use candidates::CandidateStore;
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -34,6 +36,8 @@ struct TumbledApp {
     phantom_fonts: HashSet<String>,
     show_phantom: bool,
     current: Option<FontProject>,
+    candidates: CandidateStore,
+    glyph_clipboard: Option<Glyph>,
     current_page: usize,
     editor: Option<GlyphEditor>,
     status: String,
@@ -43,8 +47,6 @@ struct TumbledApp {
 struct EditorSnapshot {
     glyph: Glyph,
     dirty: bool,
-    zoom: f32,
-    pan: Vec2,
     show_grid: bool,
     show_phantom: bool,
 }
@@ -53,6 +55,7 @@ struct GlyphEditor {
     codepoint: u32,
     region: String,
     suffix: Option<String>,
+    candidate_source: Option<String>,
     glyph: Glyph,
     states: HashMap<Option<String>, EditorSnapshot>,
     zoom: f32,
@@ -79,6 +82,7 @@ impl GlyphEditor {
             suffix,
             glyph,
             states: HashMap::new(),
+            candidate_source: None,
             zoom: 20.0,
             pan: Vec2::new(24.0, 24.0),
             show_grid: true,
@@ -94,8 +98,6 @@ impl GlyphEditor {
         EditorSnapshot {
             glyph: self.glyph.clone(),
             dirty: self.dirty,
-            zoom: self.zoom,
-            pan: self.pan,
             show_grid: self.show_grid,
             show_phantom: self.show_phantom,
         }
@@ -104,8 +106,6 @@ impl GlyphEditor {
     fn restore(&mut self, snapshot: EditorSnapshot) {
         self.glyph = snapshot.glyph;
         self.dirty = snapshot.dirty;
-        self.zoom = snapshot.zoom;
-        self.pan = snapshot.pan;
         self.show_grid = snapshot.show_grid;
         self.show_phantom = snapshot.show_phantom;
         self.drag_value = None;
@@ -153,6 +153,7 @@ impl GlyphEditor {
             return;
         }
 
+        self.candidate_source = None;
         let old = self.snapshot();
         self.states.insert(self.suffix.clone(), old);
         let fallback = new_suffix
@@ -206,6 +207,8 @@ impl TumbledApp {
             phantom_fonts,
             show_phantom,
             current: None,
+            candidates: CandidateStore::default(),
+            glyph_clipboard: None,
             current_page: 0,
             editor: None,
             status,
@@ -215,7 +218,13 @@ impl TumbledApp {
     fn open_project(&mut self, entry: &ProjectEntry) {
         match FontProject::load(&entry.dir) {
             Ok(project) => {
-                self.status = format!("已打开 {}：{} 个字形", project.name, project.glyphs.len());
+                self.candidates = CandidateStore::load(&self.root, &project.name);
+                self.status = format!(
+                    "已打开 {}：{} 个字形 · {} 组候选",
+                    project.name,
+                    project.glyphs.len(),
+                    self.candidates.source_count()
+                );
                 self.current = Some(project);
                 self.current_page = 0;
                 self.editor = None;
@@ -653,6 +662,17 @@ impl TumbledApp {
         }
         let mut editor_region = editor.region.clone();
         let mut phantom_available = self.phantom_fonts.contains(&editor_region);
+        let mut candidate_options = self
+            .candidates
+            .find(editor.codepoint, editor.suffix.as_deref());
+        if candidate_options.is_empty() {
+            editor.candidate_source = None;
+        } else if !candidate_options
+            .iter()
+            .any(|(source, _)| editor.candidate_source.as_deref() == Some(source.as_str()))
+        {
+            editor.candidate_source = Some(candidate_options[0].0.clone());
+        }
 
         egui::Panel::top("editor_header").show(ui, |ui| {
             ui.add_space(4.0);
@@ -730,6 +750,74 @@ impl TumbledApp {
                             ))
                             .color(MUTED),
                         );
+                        if editor.suffix.is_some() && !candidate_options.is_empty() {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("候选字形").strong());
+                                if candidate_options.len() > 1 {
+                                    for (source, _) in &candidate_options {
+                                        if ui
+                                            .selectable_label(
+                                                editor.candidate_source.as_deref()
+                                                    == Some(source.as_str()),
+                                                source,
+                                            )
+                                            .clicked()
+                                        {
+                                            editor.candidate_source = Some(source.clone());
+                                        }
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(&candidate_options[0].0).small().color(MUTED),
+                                    );
+                                }
+                            });
+                            let active_source = editor
+                                .candidate_source
+                                .clone()
+                                .unwrap_or_else(|| candidate_options[0].0.clone());
+                            let candidate_glyph = candidate_options
+                                .iter()
+                                .find(|(source, _)| source == &active_source)
+                                .map(|(_, glyph)| glyph.clone());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    draw_char_cell(
+                                        ui,
+                                        project,
+                                        editor.codepoint,
+                                        Some(&editor.glyph),
+                                        false,
+                                        76.0,
+                                        3.0,
+                                    );
+                                    ui.label(RichText::new("当前").small().color(MUTED));
+                                });
+                                ui.vertical(|ui| {
+                                    if let Some(glyph) = &candidate_glyph {
+                                        draw_char_cell(
+                                            ui,
+                                            project,
+                                            editor.codepoint,
+                                            Some(glyph),
+                                            false,
+                                            76.0,
+                                            3.0,
+                                        );
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("候选 · {active_source}"))
+                                            .small()
+                                            .color(MUTED),
+                                    );
+                                });
+                            });
+                            ui.label(RichText::new("C：用候选替换当前字形").small().color(MUTED));
+                            ui.add_space(6.0);
+                            ui.separator();
+                        }
                         ui.add_space(8.0);
                         egui::Grid::new("glyph_metrics")
                             .num_columns(2)
@@ -842,6 +930,17 @@ impl TumbledApp {
             self.region = editor.region.clone();
             editor_region = editor.region.clone();
             phantom_available = self.phantom_fonts.contains(&editor_region);
+            candidate_options = self
+                .candidates
+                .find(editor.codepoint, editor.suffix.as_deref());
+            if candidate_options.is_empty() {
+                editor.candidate_source = None;
+            } else if !candidate_options
+                .iter()
+                .any(|(source, _)| editor.candidate_source.as_deref() == Some(source.as_str()))
+            {
+                editor.candidate_source = Some(candidate_options[0].0.clone());
+            }
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -853,8 +952,46 @@ impl TumbledApp {
             self.status = message;
         }
 
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+        let command = ui.input(|i| i.modifiers.command);
+        if command && ui.input(|i| i.key_pressed(egui::Key::S)) {
             save = true;
+        }
+        if command && ui.input(|i| i.key_pressed(egui::Key::C)) {
+            self.glyph_clipboard = Some(editor.glyph.clone());
+            self.status = format!(
+                "已复制当前字形：U+{:04X} {}×{}",
+                editor.codepoint, editor.glyph.width, editor.glyph.height
+            );
+        }
+        if command && ui.input(|i| i.key_pressed(egui::Key::V)) {
+            if let Some(glyph) = self.glyph_clipboard.clone() {
+                editor.glyph = glyph;
+                editor.glyph.normalize();
+                editor.dirty = true;
+                self.status = format!(
+                    "已粘贴整个字形：{}×{}",
+                    editor.glyph.width, editor.glyph.height
+                );
+            } else {
+                self.status = "剪贴板为空".to_owned();
+            }
+        }
+        if !command && ui.input(|i| i.key_pressed(egui::Key::C)) {
+            let active_source = editor
+                .candidate_source
+                .clone()
+                .or_else(|| candidate_options.first().map(|(source, _)| source.clone()));
+            if let Some((source, glyph)) = candidate_options
+                .iter()
+                .find(|(source, _)| Some(source) == active_source.as_ref())
+            {
+                editor.glyph = glyph.clone();
+                editor.glyph.normalize();
+                editor.dirty = true;
+                self.status = format!("已用候选替换当前字形：{source}");
+            } else {
+                self.status = "当前 region 没有候选字形".to_owned();
+            }
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             close = true;

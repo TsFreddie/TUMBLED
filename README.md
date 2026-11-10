@@ -115,6 +115,7 @@ fonts/TUMBLED_<size>/
     20013-J.txt      # optional regional variant (Japanese in this example)
 tool/                # font generation tool (PBF / PBL)
 build.js             # the build pipeline
+cands/               # local editor candidate glyphs (git-ignored)
 ```
 
 A glyph file starts with a header line `<advance> <top> <left>` followed by

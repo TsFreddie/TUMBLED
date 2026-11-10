@@ -1,4 +1,10 @@
 {
+  // Only these are actual JS/TS sources. Without an explicit `include`, tsserver
+  // globs `**/*` across the whole repo (54k files in fonts/, 164M build/,
+  // 5.4G gui/target/) on every change and eventually blows up / spams the
+  // "exclude large folders" prompt.
+  "include": ["build.js", "tool/**/*.ts"],
+  "exclude": ["node_modules", "gui", "build", "fonts", "images", "locale"],
   "compilerOptions": {
     // Environment setup & latest features
     "lib": ["ESNext"],

@@ -42,11 +42,21 @@ cargo run -- --project TUMBLED_14 --glyph 20013
   simply use SC and are not counted as missing. Regions sharing a mapping
   target share one editor and one file (for example `TC`/`HC` mapping to `TC`).
   Regional glyphs save as `fonts/<project>/glyphs/<codepoint>-<suffix>.txt`.
+  Switching regions keeps the same canvas zoom and pan; those are shared by
+  all regions of the current glyph.
 - **Glyph editor**: draw/erase pixels with the mouse, adjust `advance`, `top`
   and `left`, and save the glyph back to
   `fonts/<project>/glyphs/<codepoint>.txt` or the selected regional variant.
   Canvas zoom: wheel steps 2 px, Ctrl/Cmd steps 1 px, Shift steps 12 px;
-  middle-button drag pans.
+  middle-button drag pans. `Ctrl+C` copies the whole current glyph and
+  `Ctrl+V` replaces the whole current glyph, so a glyph can be pasted across
+  regions.
+- **Candidate glyphs**: if `cands/<project>/<source>/<suffix>/<codepoint>.txt`
+  exists, the right sidebar shows the current glyph and the candidate side by
+  side. Press `C` to replace the current editing buffer with the selected
+  candidate; the candidate itself is never modified. `cands/` is separate
+  from `fonts/` and is git-ignored, so candidates never affect the build or
+  font coverage.
 - **Source Han Sans phantom**: `assets/fonts/` bundles the SC/TC/HC/J/K
   variable Source Han Sans faces. Press `P` (or use the checkbox) to toggle a
   phantom glyph drawn at a fixed top-left screen position and fixed screen size

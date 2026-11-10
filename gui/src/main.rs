@@ -3,6 +3,7 @@ mod ignore;
 mod model;
 mod pages;
 mod regional;
+mod replacement;
 mod scripts;
 
 use candidates::CandidateStore;
@@ -12,6 +13,7 @@ use eframe::egui::{
 use model::{FontProject, Glyph, ProjectEntry, find_project_root, scan_projects};
 use pages::{Page, PageCategory, load_pages};
 use regional::RegionalMapping;
+use replacement::{CellState, Pattern, ReplacementPair, apply_pair, match_count};
 use scripts::ScriptStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -26,7 +28,12 @@ const SCRIPT_MARK: Color32 = Color32::from_rgb(105, 88, 190);
 
 #[derive(Default, Serialize, Deserialize)]
 struct UiPrefs {
+    #[serde(default)]
     show_phantom: bool,
+    #[serde(default)]
+    replacements: HashMap<String, Vec<ReplacementPair>>,
+    #[serde(default)]
+    active_replacements: HashMap<String, usize>,
 }
 
 #[derive(Clone)]
@@ -61,6 +68,10 @@ struct TumbledApp {
     script_page_marks: HashMap<(String, String, usize), HashSet<u32>>,
     glyph_clipboard: Option<Glyph>,
     editor_views: HashMap<String, EditorView>,
+    replacements: HashMap<String, Vec<ReplacementPair>>,
+    active_replacements: HashMap<String, usize>,
+    replacement_dialog: Option<ReplacementDialog>,
+    batch_confirm: Option<BatchConfirm>,
     current_page: usize,
     editor: Option<GlyphEditor>,
     status: String,
@@ -72,6 +83,123 @@ struct EditorSnapshot {
     dirty: bool,
     show_grid: bool,
     show_phantom: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SelectionRect {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl SelectionRect {
+    fn new(x0: usize, y0: usize, x1: usize, y1: usize) -> Self {
+        Self {
+            x0: x0.min(x1),
+            y0: y0.min(y1),
+            x1: x0.max(x1),
+            y1: y0.max(y1),
+        }
+    }
+
+    fn width(self) -> usize {
+        self.x1 - self.x0 + 1
+    }
+
+    fn height(self) -> usize {
+        self.y1 - self.y0 + 1
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GlyphReference {
+    codepoint: u32,
+    region: String,
+    glyph: Glyph,
+    selection: SelectionRect,
+    drag_start: Option<(usize, usize)>,
+}
+
+impl GlyphReference {
+    fn new(codepoint: u32, region: String, glyph: Glyph) -> Self {
+        let width = glyph.width.max(1);
+        let height = glyph.height.max(1);
+        Self {
+            codepoint,
+            region,
+            glyph,
+            selection: SelectionRect::new(0, 0, width - 1, height - 1),
+            drag_start: None,
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.selection = SelectionRect::new(
+            0,
+            0,
+            self.glyph.width.max(1) - 1,
+            self.glyph.height.max(1) - 1,
+        );
+        self.drag_start = None;
+    }
+
+    fn pattern_from_selection(&self) -> Pattern {
+        let selected = self.selection;
+        let mut pattern = Pattern::new(selected.width(), selected.height());
+        for y in 0..selected.height() {
+            for x in 0..selected.width() {
+                let gx = selected.x0 + x;
+                let gy = selected.y0 + y;
+                let present = gx < self.glyph.width
+                    && gy < self.glyph.height
+                    && self.glyph.data[gy * self.glyph.width + gx];
+                pattern.set_cell(
+                    x,
+                    y,
+                    if present {
+                        CellState::Present
+                    } else {
+                        CellState::Absent
+                    },
+                );
+            }
+        }
+        pattern
+    }
+}
+
+struct ReplacementDialog {
+    project: String,
+    pairs: Vec<ReplacementPair>,
+    selected: usize,
+    brush: CellState,
+    reference: Option<GlyphReference>,
+    dirty: bool,
+    needs_save: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct BatchStats {
+    glyphs: usize,
+    matches: usize,
+}
+
+impl BatchStats {
+    fn add(&mut self, matches: usize) {
+        if matches > 0 {
+            self.glyphs += 1;
+            self.matches += matches;
+        }
+    }
+}
+
+struct BatchConfirm {
+    project: String,
+    pair: ReplacementPair,
+    base: BatchStats,
+    regional: BatchStats,
+    include_regional: bool,
 }
 
 struct GlyphEditor {
@@ -214,7 +342,15 @@ impl TumbledApp {
             });
         let region = regional.base.clone();
         let phantom_fonts = load_phantom_fonts(&cc.egui_ctx, &root);
-        let show_phantom = load_prefs(&root).show_phantom;
+        let mut prefs = load_prefs(&root);
+        let show_phantom = prefs.show_phantom;
+        for pairs in prefs.replacements.values_mut() {
+            for pair in pairs {
+                pair.sanitize();
+            }
+        }
+        let replacements = prefs.replacements;
+        let active_replacements = prefs.active_replacements;
         let status = if projects.is_empty() {
             format!("在 {} 下没有找到字体项目", root.display())
         } else {
@@ -238,6 +374,10 @@ impl TumbledApp {
             script_page_marks: HashMap::new(),
             glyph_clipboard: None,
             editor_views: HashMap::new(),
+            replacements,
+            active_replacements,
+            replacement_dialog: None,
+            batch_confirm: None,
             current_page: 0,
             editor: None,
             status,
@@ -287,6 +427,76 @@ impl TumbledApp {
         editor.zoom = view.zoom;
         editor.pan = view.pan;
         self.editor = Some(editor);
+    }
+
+    fn save_ui_prefs(&self) -> Result<(), String> {
+        save_prefs(
+            &self.root,
+            &UiPrefs {
+                show_phantom: self.show_phantom,
+                replacements: self.replacements.clone(),
+                active_replacements: self.active_replacements.clone(),
+            },
+        )
+    }
+
+    fn active_pair_index(&self, project: &str, pair_count: usize) -> Option<usize> {
+        if pair_count == 0 {
+            None
+        } else {
+            Some(
+                self.active_replacements
+                    .get(project)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(pair_count - 1),
+            )
+        }
+    }
+
+    fn active_pair(&self, project: &str) -> Option<ReplacementPair> {
+        let pairs = self.replacements.get(project)?;
+        let index = self.active_pair_index(project, pairs.len())?;
+        pairs.get(index).cloned()
+    }
+
+    fn open_replacement_dialog(&mut self, project: &str, reference: Option<GlyphReference>) {
+        let mut pairs = self.replacements.get(project).cloned().unwrap_or_default();
+        let mut selected = self.active_pair_index(project, pairs.len()).unwrap_or(0);
+        let mut dirty = false;
+        if reference.is_some() && pairs.is_empty() {
+            pairs.push(ReplacementPair::new(next_pair_name(&pairs)));
+            selected = 0;
+            dirty = true;
+        }
+        self.replacement_dialog = Some(ReplacementDialog {
+            project: project.to_owned(),
+            pairs,
+            selected,
+            brush: CellState::Present,
+            reference,
+            dirty,
+            needs_save: false,
+        });
+    }
+
+    fn open_batch_confirm(&mut self, project: &str) {
+        let Some(pair) = self.active_pair(project) else {
+            self.status = "没有可用的替换对".to_owned();
+            return;
+        };
+        let Some(project_data) = self.current.as_ref() else {
+            return;
+        };
+        let base = batch_stats(project_data.glyphs.values(), &pair);
+        let regional = batch_stats(project_data.regional_glyphs.values(), &pair);
+        self.batch_confirm = Some(BatchConfirm {
+            project: project.to_owned(),
+            pair,
+            base,
+            regional,
+            include_regional: true,
+        });
     }
 
     fn page_coverage(&self, project: &FontProject, page: &Page) -> usize {
@@ -348,7 +558,7 @@ impl TumbledApp {
         }
         if args.iter().any(|arg| arg == "--phantom") {
             self.show_phantom = true;
-            let _ = save_prefs(&self.root, &UiPrefs { show_phantom: true });
+            let _ = self.save_ui_prefs();
             if let Some(editor) = &mut self.editor {
                 editor.show_phantom = true;
             }
@@ -455,17 +665,22 @@ impl TumbledApp {
         let mut select_page: Option<usize> = None;
         let mut ref_message: Option<String> = None;
         let mut new_region: Option<String> = None;
-        let region_key = ui.input(|i| {
-            [
-                (egui::Key::Num1, "SC"),
-                (egui::Key::Num2, "TC"),
-                (egui::Key::Num3, "HC"),
-                (egui::Key::Num4, "J"),
-                (egui::Key::Num5, "K"),
-            ]
-            .into_iter()
-            .find_map(|(key, region)| i.key_pressed(key).then_some(region))
-        });
+        let modal_open = self.replacement_dialog.is_some() || self.batch_confirm.is_some();
+        let region_key = if modal_open {
+            None
+        } else {
+            ui.input(|i| {
+                [
+                    (egui::Key::Num1, "SC"),
+                    (egui::Key::Num2, "TC"),
+                    (egui::Key::Num3, "HC"),
+                    (egui::Key::Num4, "J"),
+                    (egui::Key::Num5, "K"),
+                ]
+                .into_iter()
+                .find_map(|(key, region)| i.key_pressed(key).then_some(region))
+            })
+        };
         if let Some(region) = region_key {
             self.region = region.to_owned();
         }
@@ -473,6 +688,22 @@ impl TumbledApp {
         let script_names = self.scripts.names();
         let mut selected_script = self.active_script.clone();
         let mut only_marked = self.only_marked;
+        let project_name = self
+            .current
+            .as_ref()
+            .map(|project| project.name.clone())
+            .unwrap_or_default();
+        let replacement_pairs = self
+            .replacements
+            .get(&project_name)
+            .cloned()
+            .unwrap_or_default();
+        let mut selected_replacement = self
+            .active_pair_index(&project_name, replacement_pairs.len())
+            .unwrap_or(0);
+        let previous_replacement = selected_replacement;
+        let mut open_replacements = false;
+        let mut request_batch = false;
 
         if let Some(project) = &mut self.current {
             egui::Panel::top("project_header").show(ui, |ui| {
@@ -540,6 +771,42 @@ impl TumbledApp {
                         ui.checkbox(&mut only_marked, "只看标记");
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label("替换对");
+                    if replacement_pairs.is_empty() {
+                        ui.label(RichText::new("（无）").small().color(MUTED));
+                    } else {
+                        egui::ComboBox::from_id_salt("active_replacement_pair")
+                            .selected_text(replacement_pairs[selected_replacement].display_name())
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                for (index, pair) in replacement_pairs.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut selected_replacement,
+                                        index,
+                                        pair.display_name(),
+                                    );
+                                }
+                            });
+                    }
+                    if ui.button("编辑替换对…").clicked() {
+                        open_replacements = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !replacement_pairs.is_empty(),
+                            egui::Button::new("对全部替换…"),
+                        )
+                        .clicked()
+                    {
+                        request_batch = true;
+                    }
+                    ui.label(
+                        RichText::new("编辑器中按 T 应用到当前字形")
+                            .small()
+                            .color(MUTED),
+                    );
+                });
                 ui.add_space(4.0);
             });
         }
@@ -549,6 +816,19 @@ impl TumbledApp {
         }
         self.active_script = selected_script;
         self.only_marked = self.active_script.is_some() && only_marked;
+        if !replacement_pairs.is_empty() && selected_replacement != previous_replacement {
+            self.active_replacements
+                .insert(project_name.clone(), selected_replacement);
+            if let Err(err) = self.save_ui_prefs() {
+                self.status = format!("保存用户设置失败：{err}");
+            }
+        }
+        if open_replacements {
+            self.open_replacement_dialog(&project_name, None);
+        }
+        if request_batch {
+            self.open_batch_confirm(&project_name);
+        }
 
         if let Some(project) = &self.current {
             egui::Panel::left("page_list")
@@ -794,6 +1074,23 @@ impl TumbledApp {
         let Some(mut editor) = self.editor.take() else {
             return;
         };
+        let project_name = self
+            .current
+            .as_ref()
+            .map(|project| project.name.clone())
+            .unwrap_or_default();
+        let replacement_pairs = self
+            .replacements
+            .get(&project_name)
+            .cloned()
+            .unwrap_or_default();
+        let mut selected_replacement = self
+            .active_pair_index(&project_name, replacement_pairs.len())
+            .unwrap_or(0);
+        let initial_replacement = selected_replacement;
+        let mut active_replacement = replacement_pairs.get(selected_replacement).cloned();
+        let mut open_pair_editor = false;
+        let modal_open = self.replacement_dialog.is_some() || self.batch_confirm.is_some();
         let Some(project) = self.current.as_mut() else {
             self.editor = Some(editor);
             return;
@@ -803,18 +1100,23 @@ impl TumbledApp {
         let mut save = false;
         let mut ref_message: Option<String> = None;
         let mut phantom_changed = false;
+        let mut prefs_dirty = false;
         let mut switch_region: Option<String> = None;
-        let region_key = ui.input(|i| {
-            [
-                (egui::Key::Num1, "SC"),
-                (egui::Key::Num2, "TC"),
-                (egui::Key::Num3, "HC"),
-                (egui::Key::Num4, "J"),
-                (egui::Key::Num5, "K"),
-            ]
-            .into_iter()
-            .find_map(|(key, region)| i.key_pressed(key).then_some(region))
-        });
+        let region_key = if modal_open {
+            None
+        } else {
+            ui.input(|i| {
+                [
+                    (egui::Key::Num1, "SC"),
+                    (egui::Key::Num2, "TC"),
+                    (egui::Key::Num3, "HC"),
+                    (egui::Key::Num4, "J"),
+                    (egui::Key::Num5, "K"),
+                ]
+                .into_iter()
+                .find_map(|(key, region)| i.key_pressed(key).then_some(region))
+            })
+        };
         if let Some(region) = region_key {
             switch_region = Some(region.to_owned());
         }
@@ -920,6 +1222,46 @@ impl TumbledApp {
                                     .small()
                                     .color(MUTED),
                             );
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("替换对");
+                            if replacement_pairs.is_empty() {
+                                ui.label(RichText::new("（无）").small().color(MUTED));
+                            } else {
+                                egui::ComboBox::from_id_salt("editor_active_replacement")
+                                    .selected_text(
+                                        replacement_pairs[selected_replacement].display_name(),
+                                    )
+                                    .width(105.0)
+                                    .show_ui(ui, |ui| {
+                                        for (index, pair) in replacement_pairs.iter().enumerate() {
+                                            ui.selectable_value(
+                                                &mut selected_replacement,
+                                                index,
+                                                pair.display_name(),
+                                            );
+                                        }
+                                    });
+                            }
+                            if ui
+                                .button("编辑…")
+                                .on_hover_text("编辑替换对，可从当前字形框选")
+                                .clicked()
+                            {
+                                open_pair_editor = true;
+                            }
+                        });
+                        if let Some(pair) = &active_replacement {
+                            ui.label(
+                                RichText::new(format!(
+                                    "T：应用「{}」到当前字形",
+                                    pair.display_name()
+                                ))
+                                .small()
+                                .color(MUTED),
+                            );
+                        } else {
+                            ui.label(RichText::new("T：没有可应用的替换对").small().color(MUTED));
                         }
                         if editor.suffix.is_some() && !candidate_options.is_empty() {
                             ui.add_space(8.0);
@@ -1098,6 +1440,12 @@ impl TumbledApp {
                     });
             });
 
+        if !replacement_pairs.is_empty() && selected_replacement != initial_replacement {
+            self.active_replacements
+                .insert(project_name.clone(), selected_replacement);
+            active_replacement = replacement_pairs.get(selected_replacement).cloned();
+            prefs_dirty = true;
+        }
         if let Some(region) = switch_region.take() {
             editor.switch_region(&region, project, &self.regional);
             self.region = editor.region.clone();
@@ -1118,118 +1466,150 @@ impl TumbledApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.add_space(8.0);
-            draw_editor_canvas(ui, project, &mut editor, &editor_region, phantom_available);
+            draw_editor_canvas(
+                ui,
+                project,
+                &mut editor,
+                &editor_region,
+                phantom_available,
+                !modal_open,
+            );
         });
 
         if let Some(message) = ref_message {
             self.status = message;
         }
 
-        let command = ui.input(|i| i.modifiers.command);
-        let mut copy_event = false;
-        let mut paste_text: Option<String> = None;
-        ui.input(|input| {
-            for event in &input.events {
-                match event {
-                    egui::Event::Copy => copy_event = true,
-                    egui::Event::Paste(text) => paste_text = Some(text.clone()),
-                    _ => {}
+        if !modal_open {
+            let command = ui.input(|i| i.modifiers.command);
+            let mut copy_event = false;
+            let mut paste_text: Option<String> = None;
+            ui.input(|input| {
+                for event in &input.events {
+                    match event {
+                        egui::Event::Copy => copy_event = true,
+                        egui::Event::Paste(text) => paste_text = Some(text.clone()),
+                        _ => {}
+                    }
+                }
+            });
+            if command && ui.input(|i| i.key_pressed(egui::Key::S)) {
+                save = true;
+            }
+            if copy_event || (command && ui.input(|i| i.key_pressed(egui::Key::C))) {
+                self.glyph_clipboard = Some(editor.glyph.clone());
+                ui.ctx().copy_text(editor.glyph.to_text());
+                self.status = format!(
+                    "已复制当前字形：U+{:04X} {}×{}",
+                    editor.codepoint, editor.glyph.width, editor.glyph.height
+                );
+            }
+            if paste_text.is_some() || (command && ui.input(|i| i.key_pressed(egui::Key::V))) {
+                let glyph = paste_text
+                    .as_deref()
+                    .and_then(|text| Glyph::from_text(text).ok())
+                    .or_else(|| self.glyph_clipboard.clone());
+                if let Some(glyph) = glyph {
+                    editor.glyph = glyph;
+                    editor.glyph.normalize();
+                    editor.dirty = true;
+                    self.status = format!(
+                        "已粘贴整个字形：{}×{}",
+                        editor.glyph.width, editor.glyph.height
+                    );
+                } else {
+                    self.status = "剪贴板为空".to_owned();
                 }
             }
-        });
-        if command && ui.input(|i| i.key_pressed(egui::Key::S)) {
-            save = true;
-        }
-        if copy_event || (command && ui.input(|i| i.key_pressed(egui::Key::C))) {
-            self.glyph_clipboard = Some(editor.glyph.clone());
-            ui.ctx().copy_text(editor.glyph.to_text());
-            self.status = format!(
-                "已复制当前字形：U+{:04X} {}×{}",
-                editor.codepoint, editor.glyph.width, editor.glyph.height
-            );
-        }
-        if paste_text.is_some() || (command && ui.input(|i| i.key_pressed(egui::Key::V))) {
-            let glyph = paste_text
-                .as_deref()
-                .and_then(|text| Glyph::from_text(text).ok())
-                .or_else(|| self.glyph_clipboard.clone());
-            if let Some(glyph) = glyph {
-                editor.glyph = glyph;
-                editor.glyph.normalize();
-                editor.dirty = true;
-                self.status = format!(
-                    "已粘贴整个字形：{}×{}",
-                    editor.glyph.width, editor.glyph.height
-                );
-            } else {
-                self.status = "剪贴板为空".to_owned();
+            if !command && ui.input(|i| i.key_pressed(egui::Key::C)) {
+                let active_source = editor
+                    .candidate_source
+                    .clone()
+                    .or_else(|| candidate_options.first().map(|(source, _)| source.clone()));
+                if let Some((source, glyph)) = candidate_options
+                    .iter()
+                    .find(|(source, _)| Some(source) == active_source.as_ref())
+                {
+                    editor.glyph = glyph.clone();
+                    editor.glyph.normalize();
+                    editor.dirty = true;
+                    self.status = format!("已用候选替换当前字形：{source}");
+                } else {
+                    self.status = "当前 region 没有候选字形".to_owned();
+                }
             }
-        }
-        if !command && ui.input(|i| i.key_pressed(egui::Key::C)) {
-            let active_source = editor
-                .candidate_source
-                .clone()
-                .or_else(|| candidate_options.first().map(|(source, _)| source.clone()));
-            if let Some((source, glyph)) = candidate_options
-                .iter()
-                .find(|(source, _)| Some(source) == active_source.as_ref())
-            {
-                editor.glyph = glyph.clone();
-                editor.glyph.normalize();
-                editor.dirty = true;
-                self.status = format!("已用候选替换当前字形：{source}");
-            } else {
-                self.status = "当前 region 没有候选字形".to_owned();
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                close = true;
             }
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            close = true;
-        }
-        if phantom_available && ui.input(|i| i.key_pressed(egui::Key::P)) {
-            editor.show_phantom = !editor.show_phantom;
-            phantom_changed = true;
-        }
-        if phantom_changed {
-            self.show_phantom = editor.show_phantom;
-            let _ = save_prefs(
-                &self.root,
-                &UiPrefs {
-                    show_phantom: self.show_phantom,
-                },
-            );
-        }
+            if phantom_available && ui.input(|i| i.key_pressed(egui::Key::P)) {
+                editor.show_phantom = !editor.show_phantom;
+                phantom_changed = true;
+            }
+            if phantom_changed {
+                self.show_phantom = editor.show_phantom;
+                prefs_dirty = true;
+            }
 
-        if !command && ui.input(|i| i.key_pressed(egui::Key::Z)) {
-            let region = editor.region.clone();
-            if region == self.regional.base {
-                self.status = "SC 是基础字形，没有 regional mapping 可以切换".to_owned();
-            } else {
-                let old_mapping = self.regional.clone();
-                if let Some(new_value) = self.regional.toggle_weak(editor.codepoint, &region) {
-                    if let Err(err) = self.regional.save(&self.root.join("regional_mapping.json")) {
-                        self.regional = old_mapping;
-                        self.status = format!("保存 mapping 失败：{err}");
-                    } else {
-                        self.script_page_marks.clear();
-                        editor.switch_region(&region, project, &self.regional);
-                        self.region = editor.region.clone();
-                        candidate_options = self
-                            .candidates
-                            .find(editor.codepoint, editor.suffix.as_deref());
-                        if candidate_options.is_empty() {
-                            editor.candidate_source = None;
-                        } else if !candidate_options.iter().any(|(source, _)| {
-                            editor.candidate_source.as_deref() == Some(source.as_str())
-                        }) {
-                            editor.candidate_source = Some(candidate_options[0].0.clone());
-                        }
+            if !command
+                && !ui.ctx().egui_wants_keyboard_input()
+                && ui.input(|i| i.key_pressed(egui::Key::T))
+            {
+                if let Some(pair) = &active_replacement {
+                    if let Some(applied) = apply_pair(&editor.glyph, pair) {
+                        editor.glyph = applied.glyph;
+                        editor.dirty = true;
                         self.status = format!(
-                            "mapping U+{:04X} {} -> {}",
-                            editor.codepoint, region, new_value
+                            "替换对「{}」：{} 处匹配",
+                            pair.display_name(),
+                            applied.matches
+                        );
+                    } else if pair.can_apply() {
+                        self.status = format!("替换对「{}」：没有匹配", pair.display_name());
+                    } else {
+                        self.status = format!(
+                            "替换对「{}」还没有画匹配规则或替换内容",
+                            pair.display_name()
                         );
                     }
                 } else {
-                    self.status = format!("U+{:04X} 没有 {} 的 mapping", editor.codepoint, region);
+                    self.status = "没有替换对，请在字体页面创建".to_owned();
+                }
+            }
+            if !command && ui.input(|i| i.key_pressed(egui::Key::Z)) {
+                let region = editor.region.clone();
+                if region == self.regional.base {
+                    self.status = "SC 是基础字形，没有 regional mapping 可以切换".to_owned();
+                } else {
+                    let old_mapping = self.regional.clone();
+                    if let Some(new_value) = self.regional.toggle_weak(editor.codepoint, &region) {
+                        if let Err(err) =
+                            self.regional.save(&self.root.join("regional_mapping.json"))
+                        {
+                            self.regional = old_mapping;
+                            self.status = format!("保存 mapping 失败：{err}");
+                        } else {
+                            self.script_page_marks.clear();
+                            editor.switch_region(&region, project, &self.regional);
+                            self.region = editor.region.clone();
+                            candidate_options = self
+                                .candidates
+                                .find(editor.codepoint, editor.suffix.as_deref());
+                            if candidate_options.is_empty() {
+                                editor.candidate_source = None;
+                            } else if !candidate_options.iter().any(|(source, _)| {
+                                editor.candidate_source.as_deref() == Some(source.as_str())
+                            }) {
+                                editor.candidate_source = Some(candidate_options[0].0.clone());
+                            }
+                            self.status = format!(
+                                "mapping U+{:04X} {} -> {}",
+                                editor.codepoint, region, new_value
+                            );
+                        }
+                    } else {
+                        self.status =
+                            format!("U+{:04X} 没有 {} 的 mapping", editor.codepoint, region);
+                    }
                 }
             }
         }
@@ -1280,11 +1660,360 @@ impl TumbledApp {
                     pan: editor.pan,
                 },
             );
+            if prefs_dirty {
+                let _ = self.save_ui_prefs();
+            }
             self.editor = None;
             return;
         }
 
+        if open_pair_editor {
+            let reference = GlyphReference::new(
+                editor.codepoint,
+                editor.region.clone(),
+                editor.glyph.clone(),
+            );
+            self.open_replacement_dialog(&project_name, Some(reference));
+        }
+        if prefs_dirty {
+            let _ = self.save_ui_prefs();
+        }
         self.editor = Some(editor);
+    }
+
+    fn draw_replacement_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.replacement_dialog.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut duplicate_selected = false;
+        let mut delete_selected = false;
+        let project = dialog.project.clone();
+        let modal = egui::Modal::new(egui::Id::unique("replacement_dialog")).show(ctx, |ui| {
+            ui.set_width(1000.0);
+            ui.horizontal(|ui| {
+                ui.heading("替换对");
+                ui.label(RichText::new(format!("字体：{project}")).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("完成").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "匹配规则：? 未定义（忽略）/ # 有（必须存在）/ - 无（必须为空）。\
+                     替换：? 保持 / # 画上 / - 擦除。替换对保存在用户设置中，不入库。",
+                )
+                .small()
+                .color(MUTED),
+            );
+            ui.separator();
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(190.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("新建").clicked() {
+                            let name = next_pair_name(&dialog.pairs);
+                            dialog.pairs.push(ReplacementPair::new(name));
+                            dialog.selected = dialog.pairs.len() - 1;
+                            dialog.dirty = true;
+                        }
+                        if ui
+                            .add_enabled(!dialog.pairs.is_empty(), egui::Button::new("复制"))
+                            .clicked()
+                        {
+                            duplicate_selected = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(520.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if dialog.pairs.is_empty() {
+                                ui.label(
+                                    RichText::new("还没有替换对，点击「新建」开始。")
+                                        .small()
+                                        .color(MUTED),
+                                );
+                            }
+                            for (index, pair) in dialog.pairs.iter().enumerate() {
+                                let label = format!("{}. {}", index + 1, pair.display_name());
+                                if ui
+                                    .selectable_label(dialog.selected == index, label)
+                                    .clicked()
+                                {
+                                    dialog.selected = index;
+                                }
+                            }
+                        });
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    if dialog.pairs.is_empty() {
+                        ui.add_space(40.0);
+                        ui.label(
+                            RichText::new("新建一个替换对，然后分别绘制匹配和替换图案。")
+                                .color(MUTED),
+                        );
+                        return;
+                    }
+                    if dialog.selected >= dialog.pairs.len() {
+                        dialog.selected = dialog.pairs.len() - 1;
+                    }
+                    let mut capture_source = false;
+                    let mut capture_target = false;
+                    if let Some(reference) = dialog.reference.as_mut() {
+                        let captured = draw_glyph_reference_panel(ui, reference);
+                        capture_source = captured.0;
+                        capture_target = captured.1;
+                        ui.separator();
+                    }
+                    if capture_source || capture_target {
+                        if let Some(reference) = dialog.reference.as_ref() {
+                            let pattern = reference.pattern_from_selection();
+                            if let Some(pair) = dialog.pairs.get_mut(dialog.selected) {
+                                if capture_source {
+                                    pair.source = pattern.clone();
+                                }
+                                if capture_target {
+                                    pair.target = pattern;
+                                }
+                                dialog.dirty = true;
+                            }
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("名称");
+                        let pair = &mut dialog.pairs[dialog.selected];
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut pair.name).desired_width(260.0))
+                            .changed()
+                        {
+                            dialog.dirty = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("画笔");
+                        for state in [CellState::Undefined, CellState::Present, CellState::Absent] {
+                            if ui
+                                .selectable_label(
+                                    dialog.brush == state,
+                                    format!("{} {}", state.label(), state.symbol()),
+                                )
+                                .clicked()
+                            {
+                                dialog.brush = state;
+                            }
+                        }
+                        ui.label(
+                            RichText::new("左键绘制 · 右键恢复未定义")
+                                .small()
+                                .color(MUTED),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    let mut source_changed = false;
+                    let mut target_changed = false;
+                    {
+                        let pair = &mut dialog.pairs[dialog.selected];
+                        ui.horizontal_top(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(390.0);
+                                source_changed = draw_pattern_editor(
+                                    ui,
+                                    "匹配规则",
+                                    true,
+                                    &mut pair.source,
+                                    dialog.brush,
+                                );
+                            });
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(390.0);
+                                target_changed = draw_pattern_editor(
+                                    ui,
+                                    "替换为",
+                                    false,
+                                    &mut pair.target,
+                                    dialog.brush,
+                                );
+                            });
+                        });
+                    }
+                    if source_changed || target_changed {
+                        dialog.dirty = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let pair = &mut dialog.pairs[dialog.selected];
+                        if ui.button("清空匹配").clicked() {
+                            pair.source.clear();
+                            dialog.dirty = true;
+                        }
+                        if ui.button("清空替换").clicked() {
+                            pair.target.clear();
+                            dialog.dirty = true;
+                        }
+                        if ui.button(RichText::new("删除替换对").color(RED)).clicked() {
+                            delete_selected = true;
+                        }
+                    });
+                    let pair = &dialog.pairs[dialog.selected];
+                    ui.label(
+                        RichText::new(format!(
+                            "当前：{}×{} → {}×{} · {}",
+                            pair.source.width(),
+                            pair.source.height(),
+                            pair.target.width(),
+                            pair.target.height(),
+                            if pair.can_apply() {
+                                "可以应用"
+                            } else {
+                                "匹配规则至少需要一个 #，替换内容也要有定义"
+                            }
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                });
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+
+        if duplicate_selected && let Some(pair) = dialog.pairs.get(dialog.selected).cloned() {
+            let mut duplicate = pair;
+            duplicate.name = format!("{} 副本", duplicate.display_name());
+            dialog.pairs.insert(dialog.selected + 1, duplicate);
+            dialog.selected += 1;
+            dialog.dirty = true;
+        }
+        if delete_selected && !dialog.pairs.is_empty() {
+            dialog.pairs.remove(dialog.selected);
+            dialog.selected = dialog.selected.min(dialog.pairs.len().saturating_sub(1));
+            dialog.dirty = true;
+        }
+
+        if dialog.dirty {
+            if dialog.pairs.is_empty() {
+                self.replacements.remove(&project);
+                self.active_replacements.remove(&project);
+            } else {
+                if dialog.selected >= dialog.pairs.len() {
+                    dialog.selected = dialog.pairs.len() - 1;
+                }
+                self.replacements
+                    .insert(project.clone(), dialog.pairs.clone());
+                self.active_replacements
+                    .insert(project.clone(), dialog.selected);
+            }
+            dialog.dirty = false;
+            dialog.needs_save = true;
+        }
+        if dialog.needs_save && (!ctx.input(|i| i.pointer.any_down()) || close) {
+            if let Err(err) = self.save_ui_prefs() {
+                self.status = format!("保存用户设置失败：{err}");
+            }
+            dialog.needs_save = false;
+        }
+        if close {
+            self.replacement_dialog = None;
+        } else {
+            self.replacement_dialog = Some(dialog);
+        }
+    }
+
+    fn draw_batch_confirm(&mut self, ctx: &egui::Context) {
+        let Some(mut confirm) = self.batch_confirm.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut apply = false;
+        let modal = egui::Modal::new(egui::Id::unique("batch_confirm")).show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.heading("对全部替换");
+            ui.label(format!("替换对：{}", confirm.pair.display_name()));
+            ui.label(
+                RichText::new("将直接写入字体 glyph 文件，不能撤销。")
+                    .small()
+                    .color(RED),
+            );
+            ui.separator();
+            ui.checkbox(
+                &mut confirm.include_regional,
+                "同时替换地区变体（TC/HC/J/K 等）",
+            );
+            ui.label(format!(
+                "基础字形：{} 个字形，{} 处匹配",
+                confirm.base.glyphs, confirm.base.matches
+            ));
+            if confirm.include_regional {
+                ui.label(format!(
+                    "地区变体：{} 个字形，{} 处匹配",
+                    confirm.regional.glyphs, confirm.regional.matches
+                ));
+            } else {
+                ui.label(RichText::new("地区变体不替换").small().color(MUTED));
+            }
+            let total = total_batch_stats(confirm.base, confirm.regional, confirm.include_regional);
+            ui.label(
+                RichText::new(format!(
+                    "合计：{} 个字形，{} 处匹配",
+                    total.glyphs, total.matches
+                ))
+                .strong()
+                .color(if total.matches > 0 { ORANGE } else { MUTED }),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("取消").clicked() {
+                    close = true;
+                }
+                if ui
+                    .add_enabled(
+                        total.matches > 0,
+                        egui::Button::new(RichText::new("确认全部替换").strong()).fill(RED),
+                    )
+                    .clicked()
+                {
+                    apply = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+        if apply {
+            let result = match self.current.as_mut() {
+                Some(project) if project.name == confirm.project => {
+                    apply_pair_to_project(project, &confirm.pair, confirm.include_regional)
+                }
+                _ => Err("当前字体项目已经切换".to_owned()),
+            };
+            match result {
+                Ok(stats) => {
+                    self.script_page_marks.clear();
+                    self.status = format!(
+                        "替换对「{}」：{} 个字形，{} 处匹配",
+                        confirm.pair.display_name(),
+                        stats.glyphs,
+                        stats.matches
+                    );
+                    close = true;
+                }
+                Err(err) => {
+                    self.status = format!("批量替换失败：{err}");
+                }
+            }
+        }
+        if close {
+            self.batch_confirm = None;
+        } else {
+            self.batch_confirm = Some(confirm);
+        }
     }
 }
 
@@ -1297,6 +2026,12 @@ impl eframe::App for TumbledApp {
         } else {
             self.draw_home(ui);
         }
+        self.draw_replacement_modal(ui.ctx());
+        self.draw_batch_confirm(ui.ctx());
+    }
+
+    fn on_exit(&mut self) {
+        let _ = self.save_ui_prefs();
     }
 }
 
@@ -1513,6 +2248,7 @@ fn draw_editor_canvas(
     editor: &mut GlyphEditor,
     region: &str,
     phantom_available: bool,
+    interactive: bool,
 ) {
     let units_h = (project.height + project.height / 2).max(1) as f32;
     let min_w = (project.default_advance + 8).max(project.height).max(16) as f32;
@@ -1521,69 +2257,81 @@ fn draw_editor_canvas(
 
     // The canvas is a fixed viewport. The Scene-like pan/zoom is done by hand
     // so the mouse wheel can zoom around the cursor and the middle button can
-    // drag the view without any scrollbars.
-    let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-
-    let middle_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
-    let middle_down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
-    if middle_pressed && response.contains_pointer() {
-        editor.panning = true;
-    }
-    if middle_down && editor.panning {
-        editor.pan += ui.input(|i| i.pointer.delta());
-    } else if !middle_down {
+    // drag the view without any scrollbars. While a modal is open the canvas
+    // still draws, but must not react to raw pointer events leaking through
+    // the modal backdrop.
+    let sense = if interactive {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(ui.available_size(), sense);
+    if !interactive {
         editor.panning = false;
-    }
+        editor.drag_value = None;
+        editor.last_cell = None;
+    } else {
+        let middle_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
+        let middle_down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
+        if middle_pressed && response.contains_pointer() {
+            editor.panning = true;
+        }
+        if middle_down && editor.panning {
+            editor.pan += ui.input(|i| i.pointer.delta());
+        } else if !middle_down {
+            editor.panning = false;
+        }
 
-    let ppp = ui.ctx().pixels_per_point();
-    if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
-        if rect.contains(pointer) {
-            // Read the raw wheel events so modifiers are not lost to egui's
-            // scroll-axis mapping (Shift becomes horizontal scroll and Ctrl
-            // becomes zoom in smooth_scroll_delta).
-            let mut wheel_delta = Vec2::ZERO;
-            let mut wheel_modifiers = ui.input(|i| i.modifiers);
-            ui.input(|i| {
-                for event in &i.events {
-                    if let egui::Event::MouseWheel {
-                        delta, modifiers, ..
-                    } = event
-                    {
-                        wheel_delta = *delta;
-                        wheel_modifiers = *modifiers;
+        let ppp = ui.ctx().pixels_per_point();
+        if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+            if rect.contains(pointer) {
+                // Read the raw wheel events so modifiers are not lost to egui's
+                // scroll-axis mapping (Shift becomes horizontal scroll and Ctrl
+                // becomes zoom in smooth_scroll_delta).
+                let mut wheel_delta = Vec2::ZERO;
+                let mut wheel_modifiers = ui.input(|i| i.modifiers);
+                ui.input(|i| {
+                    for event in &i.events {
+                        if let egui::Event::MouseWheel {
+                            delta, modifiers, ..
+                        } = event
+                        {
+                            wheel_delta = *delta;
+                            wheel_modifiers = *modifiers;
+                        }
                     }
-                }
-            });
-
-            let delta = if wheel_delta.y.abs() >= wheel_delta.x.abs() {
-                wheel_delta.y
-            } else {
-                wheel_delta.x
-            };
-            if delta != 0.0 {
-                // Integer steps only: Ctrl/Cmd is fine (1 px), Shift is fast,
-                // and the normal wheel is a middle step.
-                let step = if wheel_modifiers.shift {
-                    12.0
-                } else if wheel_modifiers.ctrl || wheel_modifiers.command {
-                    1.0
+                });
+                let delta = if wheel_delta.y.abs() >= wheel_delta.x.abs() {
+                    wheel_delta.y
                 } else {
-                    2.0
+                    wheel_delta.x
                 };
-                let direction = delta.signum();
-                let old_zoom = editor.zoom;
-                let new_zoom = (old_zoom + step * direction).clamp(2.0, 128.0).round();
-                if new_zoom != old_zoom {
-                    let old_cell = old_zoom / ppp;
-                    let new_cell = new_zoom / ppp;
-                    let world = (pointer - rect.min - editor.pan) / old_cell;
-                    editor.pan = pointer - rect.min - world * new_cell;
-                    editor.zoom = new_zoom;
+                if delta != 0.0 {
+                    // Integer steps only: Ctrl/Cmd is fine (1 px), Shift is fast,
+                    // and the normal wheel is a middle step.
+                    let step = if wheel_modifiers.shift {
+                        12.0
+                    } else if wheel_modifiers.ctrl || wheel_modifiers.command {
+                        1.0
+                    } else {
+                        2.0
+                    };
+                    let direction = delta.signum();
+                    let old_zoom = editor.zoom;
+                    let new_zoom = (old_zoom + step * direction).clamp(2.0, 128.0).round();
+                    if new_zoom != old_zoom {
+                        let old_cell = old_zoom / ppp;
+                        let new_cell = new_zoom / ppp;
+                        let world = (pointer - rect.min - editor.pan) / old_cell;
+                        editor.pan = pointer - rect.min - world * new_cell;
+                        editor.zoom = new_zoom;
+                    }
                 }
             }
         }
     }
 
+    let ppp = ui.ctx().pixels_per_point();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::from_rgb(247, 247, 249));
 
@@ -1690,7 +2438,11 @@ fn draw_editor_canvas(
         );
     }
 
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    let pointer_pos = if interactive {
+        ui.input(|i| i.pointer.hover_pos())
+    } else {
+        None
+    };
     let hover_cell = pointer_pos.and_then(|pos| {
         if !rect.contains(pos) {
             return None;
@@ -1712,42 +2464,403 @@ fn draw_editor_canvas(
         }
     }
 
-    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
-    let secondary_pressed = ui.input(|i| i.pointer.secondary_pressed());
-    let primary_down = ui.input(|i| i.pointer.primary_down());
-    let secondary_down = ui.input(|i| i.pointer.secondary_down());
-    let active_down = primary_down || secondary_down;
+    if interactive {
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let secondary_pressed = ui.input(|i| i.pointer.secondary_pressed());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let secondary_down = ui.input(|i| i.pointer.secondary_down());
+        let active_down = primary_down || secondary_down;
 
-    if let Some((x, y)) = hover_cell {
-        if (primary_pressed || secondary_pressed)
-            && x >= 0
-            && y >= 0
-            && (x as f32) < units_w
-            && (y as f32) < units_h
-        {
-            let value = if secondary_pressed {
-                false
-            } else {
-                !editor.glyph.get_pixel(x, y)
-            };
-            editor.drag_value = Some(value);
-            editor.last_cell = None;
-            editor.dirty = true;
-        }
-        if active_down {
-            if let Some(value) = editor.drag_value {
-                if editor.last_cell != Some((x, y)) {
-                    editor.glyph.set_pixel(x, y, value);
-                    editor.last_cell = Some((x, y));
-                    editor.dirty = true;
+        if let Some((x, y)) = hover_cell {
+            if (primary_pressed || secondary_pressed)
+                && x >= 0
+                && y >= 0
+                && (x as f32) < units_w
+                && (y as f32) < units_h
+            {
+                let value = if secondary_pressed {
+                    false
+                } else {
+                    !editor.glyph.get_pixel(x, y)
+                };
+                editor.drag_value = Some(value);
+                editor.last_cell = None;
+                editor.dirty = true;
+            }
+            if active_down {
+                if let Some(value) = editor.drag_value {
+                    if editor.last_cell != Some((x, y)) {
+                        editor.glyph.set_pixel(x, y, value);
+                        editor.last_cell = Some((x, y));
+                        editor.dirty = true;
+                    }
                 }
             }
         }
-    }
-    if !active_down {
+        if !active_down {
+            editor.drag_value = None;
+            editor.last_cell = None;
+        }
+    } else {
         editor.drag_value = None;
         editor.last_cell = None;
     }
+}
+
+fn next_pair_name(pairs: &[ReplacementPair]) -> String {
+    for index in 1..=usize::MAX {
+        let candidate = format!("替换 {index}");
+        if !pairs
+            .iter()
+            .any(|pair| pair.display_name() == candidate.as_str())
+        {
+            return candidate;
+        }
+    }
+    "替换".to_owned()
+}
+
+fn batch_stats<'a>(glyphs: impl Iterator<Item = &'a Glyph>, pair: &ReplacementPair) -> BatchStats {
+    let mut stats = BatchStats::default();
+    for glyph in glyphs {
+        stats.add(match_count(glyph, pair));
+    }
+    stats
+}
+
+fn total_batch_stats(base: BatchStats, regional: BatchStats, include_regional: bool) -> BatchStats {
+    if include_regional {
+        BatchStats {
+            glyphs: base.glyphs + regional.glyphs,
+            matches: base.matches + regional.matches,
+        }
+    } else {
+        base
+    }
+}
+
+fn apply_pair_to_project(
+    project: &mut FontProject,
+    pair: &ReplacementPair,
+    include_regional: bool,
+) -> Result<BatchStats, String> {
+    let mut stats = BatchStats::default();
+    let base_keys: Vec<u32> = project.glyphs.keys().copied().collect();
+    for codepoint in base_keys {
+        let Some(glyph) = project.glyphs.get(&codepoint).cloned() else {
+            continue;
+        };
+        if let Some(applied) = apply_pair(&glyph, pair) {
+            project.save_glyph(codepoint, None, applied.glyph)?;
+            stats.add(applied.matches);
+        }
+    }
+    if include_regional {
+        let regional_keys: Vec<(u32, String)> = project.regional_glyphs.keys().cloned().collect();
+        for (codepoint, suffix) in regional_keys {
+            let Some(glyph) = project
+                .regional_glyphs
+                .get(&(codepoint, suffix.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            if let Some(applied) = apply_pair(&glyph, pair) {
+                project.save_glyph(codepoint, Some(&suffix), applied.glyph)?;
+                stats.add(applied.matches);
+            }
+        }
+    }
+    Ok(stats)
+}
+
+fn draw_glyph_reference_panel(ui: &mut egui::Ui, reference: &mut GlyphReference) -> (bool, bool) {
+    let mut capture_source = false;
+    let mut capture_target = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("当前字形").strong().size(16.0));
+        ui.label(
+            RichText::new(format!(
+                "U+{:04X} {} · Region {} · {}×{}",
+                reference.codepoint,
+                char::from_u32(reference.codepoint).unwrap_or(char::REPLACEMENT_CHARACTER),
+                reference.region,
+                reference.glyph.width,
+                reference.glyph.height
+            ))
+            .small()
+            .color(MUTED),
+        );
+    });
+    let glyph_width = reference.glyph.width.max(1);
+    let glyph_height = reference.glyph.height.max(1);
+    let max_side = 240.0;
+    let cell = (max_side / glyph_width.max(glyph_height) as f32).clamp(4.0, 16.0);
+    let grid_size = Vec2::new(glyph_width as f32 * cell, glyph_height as f32 * cell);
+    ui.horizontal_top(|ui| {
+        let (rect, response) = ui.allocate_exact_size(grid_size, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, Color32::WHITE);
+        for y in 0..glyph_height {
+            for x in 0..glyph_width {
+                let cell_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + x as f32 * cell, rect.top() + y as f32 * cell),
+                    Vec2::splat(cell),
+                );
+                let present = x < reference.glyph.width
+                    && y < reference.glyph.height
+                    && reference.glyph.data[y * reference.glyph.width + x];
+                painter.rect_filled(
+                    cell_rect,
+                    0.0,
+                    if present {
+                        Color32::from_rgb(30, 34, 42)
+                    } else {
+                        Color32::from_rgb(252, 252, 253)
+                    },
+                );
+                painter.rect_stroke(
+                    cell_rect,
+                    0.0,
+                    Stroke::new(1.0, Color32::from_rgb(222, 225, 231)),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+
+        let selection = reference.selection;
+        let selection_rect = egui::Rect::from_min_max(
+            egui::pos2(
+                rect.left() + selection.x0 as f32 * cell,
+                rect.top() + selection.y0 as f32 * cell,
+            ),
+            egui::pos2(
+                rect.left() + (selection.x1 + 1) as f32 * cell,
+                rect.top() + (selection.y1 + 1) as f32 * cell,
+            ),
+        );
+        painter.rect_filled(
+            selection_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(43, 108, 176, 24),
+        );
+        painter.rect_stroke(
+            selection_rect,
+            0.0,
+            Stroke::new(2.0, ACCENT),
+            StrokeKind::Inside,
+        );
+
+        let hovered_cell = ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+            if !rect.contains(pos) {
+                return None;
+            }
+            let x = ((pos.x - rect.left()) / cell).floor() as usize;
+            let y = ((pos.y - rect.top()) / cell).floor() as usize;
+            (x < glyph_width && y < glyph_height).then_some((x, y))
+        });
+        if let Some((x, y)) = hovered_cell {
+            let cell_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + x as f32 * cell, rect.top() + y as f32 * cell),
+                Vec2::splat(cell),
+            );
+            painter.rect_stroke(cell_rect, 0.0, Stroke::new(1.0, ORANGE), StrokeKind::Inside);
+            let pointer_down_on = response.is_pointer_button_down_on();
+            if pointer_down_on && ui.input(|i| i.pointer.primary_pressed()) {
+                reference.drag_start = Some((x, y));
+                reference.selection = SelectionRect::new(x, y, x, y);
+            } else if pointer_down_on && let Some((start_x, start_y)) = reference.drag_start {
+                reference.selection = SelectionRect::new(start_x, start_y, x, y);
+            }
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            reference.drag_start = None;
+        }
+        response.on_hover_text("拖动框选当前字形中的矩形区域");
+
+        ui.add_space(10.0);
+        ui.vertical(|ui| {
+            let selection = reference.selection;
+            ui.label(RichText::new("拖动框选要取用的区域").small().color(MUTED));
+            ui.label(
+                RichText::new(format!(
+                    "选区 {}×{} @ ({}, {})",
+                    selection.width(),
+                    selection.height(),
+                    selection.x0,
+                    selection.y0
+                ))
+                .small()
+                .color(MUTED),
+            );
+            if ui.button("匹配 ← 选区").clicked() {
+                capture_source = true;
+            }
+            if ui.button("替换 ← 选区").clicked() {
+                capture_target = true;
+            }
+            if ui.button("全选").clicked() {
+                reference.select_all();
+            }
+            ui.label(
+                RichText::new("从当前编辑缓冲区读取，包含未保存的修改。")
+                    .small()
+                    .color(MUTED),
+            );
+        });
+    });
+    (capture_source, capture_target)
+}
+
+fn draw_pattern_editor(
+    ui: &mut egui::Ui,
+    title: &str,
+    matching: bool,
+    pattern: &mut Pattern,
+    brush: CellState,
+) -> bool {
+    let mut changed = false;
+    ui.label(RichText::new(title).strong().size(16.0));
+    ui.label(
+        RichText::new(if matching {
+            "# 必须有像素 · - 必须为空 · ? 不参与匹配"
+        } else {
+            "# 画上像素 · - 擦除像素 · ? 保持原样"
+        })
+        .small()
+        .color(MUTED),
+    );
+    let mut width = pattern.width();
+    let mut height = pattern.height();
+    ui.horizontal(|ui| {
+        ui.label("宽");
+        let width_changed = ui
+            .add(
+                egui::DragValue::new(&mut width)
+                    .speed(1.0)
+                    .range(1..=replacement::MAX_PATTERN_SIDE),
+            )
+            .changed();
+        ui.label("高");
+        let height_changed = ui
+            .add(
+                egui::DragValue::new(&mut height)
+                    .speed(1.0)
+                    .range(1..=replacement::MAX_PATTERN_SIDE),
+            )
+            .changed();
+        if width_changed || height_changed {
+            pattern.resize(width, height);
+            changed = true;
+        }
+        ui.label(
+            RichText::new(format!("{}×{}", pattern.width(), pattern.height()))
+                .small()
+                .color(MUTED),
+        );
+    });
+
+    let available = ui.available_width().max(40.0);
+    // Keep both dimensions usable inside the modal; patterns can be tall
+    // (for example 8×14 component captures), so cap the grid height too.
+    let cell = ((available - 2.0) / pattern.width() as f32)
+        .min(260.0 / pattern.height() as f32)
+        .clamp(3.0, 30.0);
+    let size = Vec2::new(
+        pattern.width() as f32 * cell,
+        pattern.height() as f32 * cell,
+    );
+    let (outer_rect, response) =
+        ui.allocate_exact_size(Vec2::new(available, size.y), Sense::click_and_drag());
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(
+            outer_rect.left() + ((outer_rect.width() - size.x) * 0.5).max(0.0),
+            outer_rect.top(),
+        ),
+        size,
+    );
+    let painter = ui.painter_at(outer_rect);
+    painter.rect_filled(rect, 0.0, Color32::WHITE);
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, Color32::from_rgb(190, 195, 205)),
+        StrokeKind::Inside,
+    );
+
+    for y in 0..pattern.height() {
+        for x in 0..pattern.width() {
+            let cell_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + x as f32 * cell, rect.top() + y as f32 * cell),
+                Vec2::splat(cell),
+            );
+            let state = pattern.cell(x, y);
+            let background = match state {
+                CellState::Undefined => Color32::from_rgb(250, 250, 252),
+                CellState::Present => Color32::from_rgb(30, 34, 42),
+                CellState::Absent => Color32::from_rgb(250, 232, 232),
+            };
+            painter.rect_filled(cell_rect, 0.0, background);
+            if state == CellState::Absent {
+                let inset = (cell * 0.22).max(1.0);
+                let red = Color32::from_rgb(190, 70, 70);
+                painter.line_segment(
+                    [
+                        cell_rect.left_top() + Vec2::splat(inset),
+                        cell_rect.right_bottom() - Vec2::splat(inset),
+                    ],
+                    Stroke::new(1.0, red),
+                );
+                painter.line_segment(
+                    [
+                        cell_rect.right_top() + Vec2::new(-inset, inset),
+                        cell_rect.left_bottom() + Vec2::new(inset, -inset),
+                    ],
+                    Stroke::new(1.0, red),
+                );
+            }
+            painter.rect_stroke(
+                cell_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_rgb(218, 221, 228)),
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    let hovered_cell = ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+        if !rect.contains(pos) {
+            return None;
+        }
+        let x = ((pos.x - rect.left()) / cell).floor() as usize;
+        let y = ((pos.y - rect.top()) / cell).floor() as usize;
+        (x < pattern.width() && y < pattern.height()).then_some((x, y))
+    });
+    if let Some((x, y)) = hovered_cell {
+        let cell_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + x as f32 * cell, rect.top() + y as f32 * cell),
+            Vec2::splat(cell),
+        );
+        painter.rect_stroke(cell_rect, 0.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+        let pointer_down_on = response.is_pointer_button_down_on();
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let secondary_down = ui.input(|i| i.pointer.secondary_down());
+        let desired = if pointer_down_on && secondary_down {
+            Some(CellState::Undefined)
+        } else if pointer_down_on && primary_down {
+            Some(brush)
+        } else {
+            None
+        };
+        if let Some(desired) = desired
+            && pattern.cell(x, y) != desired
+        {
+            pattern.set_cell(x, y, desired);
+            changed = true;
+        }
+    }
+    response.on_hover_text("左键使用当前画笔，右键恢复为未定义");
+    changed
 }
 
 fn load_prefs(root: &Path) -> UiPrefs {
@@ -1811,4 +2924,85 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod replacement_batch_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn solid_glyph() -> Glyph {
+        Glyph {
+            advance: 4,
+            top: 0,
+            left: 0,
+            width: 2,
+            height: 1,
+            data: vec![true, false],
+        }
+    }
+
+    #[test]
+    fn batch_apply_updates_base_and_regional_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "tumbled-gui-replacement-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("glyphs")).unwrap();
+        let pair = ReplacementPair {
+            name: "test".to_owned(),
+            source: Pattern::from_rows(&["#"]),
+            target: Pattern::from_rows(&["###"]),
+        };
+        let mut project = FontProject {
+            dir: dir.clone(),
+            name: "TUMBLED_TEST".to_owned(),
+            height: 16,
+            wildcard_codepoint: 9647,
+            ref_top: 0,
+            glyphs: BTreeMap::from([
+                (1, solid_glyph()),
+                (
+                    2,
+                    Glyph {
+                        advance: 4,
+                        top: 0,
+                        left: 0,
+                        width: 0,
+                        height: 0,
+                        data: Vec::new(),
+                    },
+                ),
+            ]),
+            regional_glyphs: BTreeMap::from([((3, "TC".to_owned()), solid_glyph())]),
+            default_advance: 4,
+        };
+        let stats = apply_pair_to_project(&mut project, &pair, true).unwrap();
+        assert_eq!(stats.glyphs, 2);
+        assert_eq!(stats.matches, 2);
+        assert_eq!(project.glyphs[&1].width, 3);
+        assert!(dir.join("glyphs/1.txt").is_file());
+        assert!(!dir.join("glyphs/2.txt").is_file());
+        assert!(dir.join("glyphs/3-TC.txt").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glyph_reference_captures_selected_pixels() {
+        let glyph = Glyph {
+            advance: 3,
+            top: 0,
+            left: 0,
+            width: 3,
+            height: 3,
+            data: vec![true, false, false, false, true, true, false, false, false],
+        };
+        let mut reference = GlyphReference::new(0x4E00, "SC".to_owned(), glyph);
+        reference.selection = SelectionRect::new(1, 0, 2, 1);
+        let pattern = reference.pattern_from_selection();
+        assert_eq!(pattern.width(), 2);
+        assert_eq!(pattern.height(), 2);
+        assert_eq!(pattern.rows, vec!["--".to_owned(), "##".to_owned()]);
+    }
 }

@@ -75,12 +75,28 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
   purple marker/border. Use the `只看标记` checkbox to show only matching
   characters. `script/` is git-ignored; only indicate scripts are supported for
   now.
+- **Replacement pairs**: the project header has a replacement-pair picker,
+  `编辑替换对…` and `对全部替换…`. Open the editor to draw a match pattern and
+  its replacement on two grids with three cell states: `?` undefined (ignore /
+  keep), `#` present (must match / paint), and `-` absent (must be empty /
+  erase). A match can start anywhere over the glyph bitmap, like the old
+  `transform_unifont.ts` research script. `对全部替换…` scans every glyph in
+  the project (optionally including regional variants) and shows the number of
+  affected glyphs before writing anything. In the glyph editor, press `T` to
+  apply the currently selected pair to the editing buffer; it becomes dirty and
+  is saved with the normal save/close rules. The editor's `编辑…` button opens
+  the same dialog with the current glyph shown above the patterns; drag a
+  rectangle on that reference and use `匹配 ← 选区` / `替换 ← 选区` to copy
+  the selected pixels into the pattern. This reads the current editing buffer,
+  including unsaved changes. Pairs are saved in `gui/.state.json` (ignored by
+  git), keyed by font project.
 - **Source Han Sans phantom**: `assets/fonts/` bundles the SC/TC/HC/J/K
   variable Source Han Sans faces. Press `P` (or use the checkbox) to toggle a
   phantom glyph drawn at a fixed top-left screen position and fixed screen size
   with the selected region's font; pan/zoom the bitmap canvas underneath to
   compare. The
-  toggle state is remembered in `gui/.state.json` (not in `font.json`).
+  toggle state is remembered in `gui/.state.json` (not in `font.json`);
+  the same ignored file also stores replacement pairs.
 - **Ref top**: stored as `refTop` in `fonts/<project>/font.json` and saved
   immediately when changed. The green guide line in the editor is drawn at
   that row; the red line is the font baseline.

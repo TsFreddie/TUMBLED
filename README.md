@@ -181,7 +181,11 @@ the regional sets `SC`/`TC`/`HC`/`J`/`K`, and edits glyph bitmaps directly.
 Thumbnails use integer pixel scaling with −/+ controls; the `refTop` guide is
 stored in each `font.json`. Source Han Sans regional fonts are bundled under
 `gui/assets/fonts/` for the fixed-screen phantom glyph in the editor (toggle
-with `P`; its state is kept in `gui/.state.json`).
+with `P`; its state is kept in `gui/.state.json`). Replacement pairs are drawn
+in a modal with three-state pixel patterns, can copy a selected region of the
+current glyph as a starting pattern, and can be applied to every glyph in a
+project or to the current editor buffer with `T`; they are stored in the
+ignored `gui/.state.json`, not in the font files.
 
 ```bash
 cd gui

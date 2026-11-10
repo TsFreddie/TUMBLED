@@ -3,6 +3,7 @@ mod ignore;
 mod model;
 mod pages;
 mod regional;
+mod scripts;
 
 use candidates::CandidateStore;
 use eframe::egui::{
@@ -11,6 +12,7 @@ use eframe::egui::{
 use model::{FontProject, Glyph, ProjectEntry, find_project_root, scan_projects};
 use pages::{Page, PageCategory, load_pages};
 use regional::RegionalMapping;
+use scripts::ScriptStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,10 +22,26 @@ const GREEN: Color32 = Color32::from_rgb(38, 145, 84);
 const ORANGE: Color32 = Color32::from_rgb(196, 124, 28);
 const RED: Color32 = Color32::from_rgb(190, 70, 70);
 const MUTED: Color32 = Color32::from_rgb(110, 116, 128);
+const SCRIPT_MARK: Color32 = Color32::from_rgb(105, 88, 190);
 
 #[derive(Default, Serialize, Deserialize)]
 struct UiPrefs {
     show_phantom: bool,
+}
+
+#[derive(Clone)]
+struct EditorView {
+    zoom: f32,
+    pan: Vec2,
+}
+
+impl Default for EditorView {
+    fn default() -> Self {
+        Self {
+            zoom: 20.0,
+            pan: Vec2::new(24.0, 24.0),
+        }
+    }
 }
 
 struct TumbledApp {
@@ -37,7 +55,12 @@ struct TumbledApp {
     show_phantom: bool,
     current: Option<FontProject>,
     candidates: CandidateStore,
+    scripts: ScriptStore,
+    active_script: Option<String>,
+    only_marked: bool,
+    script_page_marks: HashMap<(String, String, usize), HashSet<u32>>,
     glyph_clipboard: Option<Glyph>,
+    editor_views: HashMap<String, EditorView>,
     current_page: usize,
     editor: Option<GlyphEditor>,
     status: String,
@@ -197,6 +220,7 @@ impl TumbledApp {
         } else {
             format!("{} 个字体项目 · {} 个 page", projects.len(), pages.len())
         };
+        let scripts = ScriptStore::load(&root);
         Self {
             root,
             projects,
@@ -208,7 +232,12 @@ impl TumbledApp {
             show_phantom,
             current: None,
             candidates: CandidateStore::default(),
+            scripts,
+            active_script: None,
+            only_marked: false,
+            script_page_marks: HashMap::new(),
             glyph_clipboard: None,
+            editor_views: HashMap::new(),
             current_page: 0,
             editor: None,
             status,
@@ -228,6 +257,7 @@ impl TumbledApp {
                 self.current = Some(project);
                 self.current_page = 0;
                 self.editor = None;
+                self.script_page_marks.clear();
             }
             Err(err) => self.status = format!("打开项目失败：{err}"),
         }
@@ -248,13 +278,15 @@ impl TumbledApp {
             .or_else(|| project.glyph(codepoint))
             .cloned()
             .unwrap_or_else(|| Glyph::new_blank(project.default_advance));
-        self.editor = Some(GlyphEditor::new(
-            codepoint,
-            region,
-            suffix,
-            glyph,
-            self.show_phantom,
-        ));
+        let view = self
+            .editor_views
+            .get(&project.name)
+            .cloned()
+            .unwrap_or_default();
+        let mut editor = GlyphEditor::new(codepoint, region, suffix, glyph, self.show_phantom);
+        editor.zoom = view.zoom;
+        editor.pan = view.pan;
+        self.editor = Some(editor);
     }
 
     fn page_coverage(&self, project: &FontProject, page: &Page) -> usize {
@@ -283,12 +315,29 @@ impl TumbledApp {
                 }
             }
         }
+        if let Some(index) = args.iter().position(|arg| arg == "--page") {
+            if let Some(value) = args.get(index + 1) {
+                if let Ok(page) = value.parse::<usize>() {
+                    self.current_page = page;
+                }
+            }
+        }
         if let Some(index) = args.iter().position(|arg| arg == "--region") {
             if let Some(value) = args.get(index + 1) {
                 if ["SC", "TC", "HC", "J", "K"].contains(&value.as_str()) {
                     self.region = value.clone();
                 }
             }
+        }
+        if let Some(index) = args.iter().position(|arg| arg == "--script") {
+            if let Some(value) = args.get(index + 1) {
+                if self.scripts.names().iter().any(|name| name == value) {
+                    self.active_script = Some(value.clone());
+                }
+            }
+        }
+        if args.iter().any(|arg| arg == "--only-marked") {
+            self.only_marked = true;
         }
         if let Some(index) = args.iter().position(|arg| arg == "--glyph") {
             if let Some(value) = args.get(index + 1) {
@@ -421,6 +470,9 @@ impl TumbledApp {
             self.region = region.to_owned();
         }
         let current_region = self.region.clone();
+        let script_names = self.scripts.names();
+        let mut selected_script = self.active_script.clone();
+        let mut only_marked = self.only_marked;
 
         if let Some(project) = &mut self.current {
             egui::Panel::top("project_header").show(ui, |ui| {
@@ -463,6 +515,31 @@ impl TumbledApp {
                         }
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label("标记脚本");
+                    if ui
+                        .selectable_label(selected_script.is_none(), "无")
+                        .clicked()
+                    {
+                        selected_script = None;
+                    }
+                    for name in &script_names {
+                        if ui
+                            .selectable_label(
+                                selected_script.as_deref() == Some(name.as_str()),
+                                name,
+                            )
+                            .clicked()
+                        {
+                            selected_script = Some(name.clone());
+                        }
+                    }
+                    if script_names.is_empty() {
+                        ui.label(RichText::new("（script/ 下没有脚本）").small().color(MUTED));
+                    } else if selected_script.is_some() {
+                        ui.checkbox(&mut only_marked, "只看标记");
+                    }
+                });
                 ui.add_space(4.0);
             });
         }
@@ -470,6 +547,8 @@ impl TumbledApp {
         if let Some(region) = new_region {
             self.region = region;
         }
+        self.active_script = selected_script;
+        self.only_marked = self.active_script.is_some() && only_marked;
 
         if let Some(project) = &self.current {
             egui::Panel::left("page_list")
@@ -547,6 +626,39 @@ impl TumbledApp {
         };
         let covered = self.page_coverage(project, page);
         let total = page.codepoints.len();
+        let script_for_page = self.active_script.clone();
+        let mut visible_codepoints = page.codepoints.clone();
+        if self.only_marked {
+            if let Some(script) = script_for_page.as_deref() {
+                let cache_key = (project.name.clone(), script.to_owned(), self.current_page);
+                let marks = if let Some(marks) = self.script_page_marks.get(&cache_key) {
+                    marks.clone()
+                } else {
+                    let marks: HashSet<u32> = page
+                        .codepoints
+                        .iter()
+                        .copied()
+                        .filter(|codepoint| {
+                            script_marked(
+                                project,
+                                &self.regional,
+                                &self.scripts,
+                                *codepoint,
+                                script,
+                            )
+                        })
+                        .collect();
+                    self.script_page_marks.insert(cache_key, marks.clone());
+                    marks
+                };
+                visible_codepoints = page
+                    .codepoints
+                    .iter()
+                    .copied()
+                    .filter(|codepoint| marks.contains(codepoint))
+                    .collect();
+            }
+        }
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -564,6 +676,20 @@ impl TumbledApp {
                     .strong()
                     .color(ACCENT),
             );
+            if let Some(script) = self.active_script.as_deref() {
+                ui.label(
+                    RichText::new(format!("Script {script}"))
+                        .small()
+                        .color(SCRIPT_MARK),
+                );
+            }
+            if self.only_marked && script_for_page.is_some() {
+                ui.label(
+                    RichText::new(format!("标记 {}/{}", visible_codepoints.len(), total))
+                        .small()
+                        .color(SCRIPT_MARK),
+                );
+            }
             ui.separator();
             ui.label(RichText::new("缩略图").small().color(MUTED));
             if ui.button("−").clicked() {
@@ -581,7 +707,7 @@ impl TumbledApp {
         ui.label(
             RichText::new(format!(
                 "U+{:04X} 起 · 点击任意字符进入点阵编辑器",
-                page.codepoints.first().copied().unwrap_or(0)
+                visible_codepoints.first().copied().unwrap_or(0)
             ))
             .small()
             .color(MUTED),
@@ -591,6 +717,10 @@ impl TumbledApp {
 
         if page.codepoints.is_empty() {
             ui.label("这个 page 没有字符。");
+            return;
+        }
+        if self.only_marked && script_for_page.is_some() && visible_codepoints.is_empty() {
+            ui.label("当前脚本没有标记任何字符。");
             return;
         }
 
@@ -604,8 +734,11 @@ impl TumbledApp {
         let gap = 6.0 / ppp;
         let available = ui.available_width().max(cell + gap);
         let columns = (((available + gap) / (cell + gap)).floor() as usize).max(1);
-        let rows = page.codepoints.len().div_ceil(columns);
+        let rows = visible_codepoints.len().div_ceil(columns);
         let mut open: Option<u32> = None;
+        let scripts = &self.scripts;
+        let regional = &self.regional;
+        let active_script = self.active_script.clone();
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -615,7 +748,7 @@ impl TumbledApp {
                     ui.horizontal(|ui| {
                         for column in 0..columns {
                             let index = row * columns + column;
-                            let Some(&codepoint) = page.codepoints.get(index) else {
+                            let Some(&codepoint) = visible_codepoints.get(index) else {
                                 break;
                             };
                             let suffix =
@@ -623,12 +756,23 @@ impl TumbledApp {
                                     .suffix_for(codepoint, &self.region, project.height);
                             let (glyph, regional_missing) =
                                 project.display_glyph(codepoint, suffix);
+                            let marked = if let Some(script) = active_script.as_deref() {
+                                let mapping = regional.variants_for(codepoint);
+                                let text = project
+                                    .glyph(codepoint)
+                                    .map(Glyph::to_text)
+                                    .unwrap_or_default();
+                                scripts.indicate(script, codepoint, &mapping, &text)
+                            } else {
+                                false
+                            };
                             let response = draw_char_cell(
                                 ui,
                                 project,
                                 codepoint,
                                 glyph,
                                 regional_missing,
+                                marked,
                                 cell,
                                 thumb_scale_f,
                             );
@@ -817,6 +961,7 @@ impl TumbledApp {
                                         editor.codepoint,
                                         Some(&editor.glyph),
                                         false,
+                                        false,
                                         76.0,
                                         3.0,
                                     );
@@ -829,6 +974,7 @@ impl TumbledApp {
                                             project,
                                             editor.codepoint,
                                             Some(glyph),
+                                            false,
                                             false,
                                             76.0,
                                             3.0,
@@ -1064,6 +1210,7 @@ impl TumbledApp {
                         self.regional = old_mapping;
                         self.status = format!("保存 mapping 失败：{err}");
                     } else {
+                        self.script_page_marks.clear();
                         editor.switch_region(&region, project, &self.regional);
                         self.region = editor.region.clone();
                         candidate_options = self
@@ -1096,6 +1243,7 @@ impl TumbledApp {
                 Ok(()) => {
                     editor.dirty = false;
                     editor.glyph.normalize();
+                    self.script_page_marks.clear();
                     self.status = format!(
                         "已保存 fonts/{}/glyphs/{}{}.txt",
                         project.name,
@@ -1115,6 +1263,7 @@ impl TumbledApp {
             match editor.save_all_dirty(project) {
                 Ok(saved) => {
                     if saved > 0 {
+                        self.script_page_marks.clear();
                         self.status = format!("已保存 {saved} 个字形");
                     }
                 }
@@ -1124,6 +1273,13 @@ impl TumbledApp {
                     return;
                 }
             }
+            self.editor_views.insert(
+                project.name.clone(),
+                EditorView {
+                    zoom: editor.zoom,
+                    pan: editor.pan,
+                },
+            );
             self.editor = None;
             return;
         }
@@ -1166,12 +1322,28 @@ fn coverage_color(covered: usize, total: usize) -> Color32 {
     }
 }
 
+fn script_marked(
+    project: &FontProject,
+    regional: &RegionalMapping,
+    scripts: &ScriptStore,
+    codepoint: u32,
+    script: &str,
+) -> bool {
+    let mapping = regional.variants_for(codepoint);
+    let text = project
+        .glyph(codepoint)
+        .map(Glyph::to_text)
+        .unwrap_or_default();
+    scripts.indicate(script, codepoint, &mapping, &text)
+}
+
 fn draw_char_cell(
     ui: &mut egui::Ui,
     project: &FontProject,
     codepoint: u32,
     glyph: Option<&Glyph>,
     regional_missing: bool,
+    marked: bool,
     size: f32,
     scale: f32,
 ) -> egui::Response {
@@ -1181,6 +1353,8 @@ fn draw_char_cell(
     let border = if let Some(glyph) = glyph {
         let background = if regional_missing {
             Color32::from_rgb(255, 243, 224)
+        } else if marked {
+            Color32::from_rgb(238, 235, 255)
         } else {
             Color32::WHITE
         };
@@ -1198,6 +1372,13 @@ fn draw_char_cell(
                 Color32::BLACK
             },
         );
+        if marked {
+            painter.circle_filled(
+                egui::pos2(rect.left() + 6.0, rect.top() + 6.0),
+                3.0,
+                SCRIPT_MARK,
+            );
+        }
         if regional_missing {
             painter.text(
                 egui::pos2(rect.right() - 3.0, rect.top() + 1.0),
@@ -1206,6 +1387,10 @@ fn draw_char_cell(
                 FontId::proportional(size * 0.25),
                 ORANGE,
             );
+        }
+        if marked {
+            SCRIPT_MARK
+        } else if regional_missing {
             ORANGE
         } else {
             Color32::from_rgb(220, 230, 220)
@@ -1222,7 +1407,7 @@ fn draw_char_cell(
         Color32::from_rgb(240, 220, 220)
     };
     painter.rect_stroke(rect, 4.0, Stroke::new(1.0, border), StrokeKind::Inside);
-    let title = if regional_missing {
+    let mut title = if regional_missing {
         format!(
             "U+{:04X}  {} · 该地区字形缺失，当前显示 SC 版本",
             codepoint,
@@ -1235,6 +1420,9 @@ fn draw_char_cell(
             char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
         )
     };
+    if marked {
+        title.push_str(" · 脚本标记");
+    }
     response.on_hover_text(title)
 }
 

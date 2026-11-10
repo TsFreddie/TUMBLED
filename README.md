@@ -121,6 +121,7 @@ fonts/TUMBLED_<size>/
 tool/                # font generation tool (PBF / PBL)
 build.js             # the build pipeline
 cands/               # local editor candidate glyphs (git-ignored)
+script/              # local Rhai indicator scripts (git-ignored)
 ```
 
 A glyph file starts with a header line `<advance> <top> <left>` followed by

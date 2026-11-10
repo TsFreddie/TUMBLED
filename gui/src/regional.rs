@@ -82,6 +82,13 @@ impl RegionalMapping {
         self.raw_value(codepoint, region)
     }
 
+    pub fn variants_for(&self, codepoint: u32) -> BTreeMap<String, String> {
+        self.variants
+            .get(&codepoint.to_string())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn raw_value(&self, codepoint: u32, region: &str) -> Option<&str> {
         self.variants
             .get(&codepoint.to_string())

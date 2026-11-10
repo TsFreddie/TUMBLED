@@ -26,6 +26,7 @@ Optional debugging arguments:
 ```bash
 cargo run -- --project TUMBLED_14          # open a project directly
 cargo run -- --project TUMBLED_14 --glyph 20013
+cargo run -- --project TUMBLED_24 --script baogai --page 3
 ```
 
 ## Features
@@ -53,15 +54,25 @@ cargo run -- --project TUMBLED_14 --glyph 20013
   and `left`, and save the glyph back to
   `fonts/<project>/glyphs/<codepoint>.txt` or the selected regional variant.
   Canvas zoom: wheel steps 2 px, Ctrl/Cmd steps 1 px, Shift steps 12 px;
-  middle-button drag pans. `Ctrl+C` copies the whole current glyph and
-  `Ctrl+V` replaces the whole current glyph, so a glyph can be pasted across
-  regions.
+  middle-button drag pans. Zoom and pan are remembered per font while the app
+  is running; leaving and reopening the editor restores them (they are not
+  persisted to disk). `Ctrl+C` copies the whole current glyph and `Ctrl+V`
+  replaces the whole current glyph, so a glyph can be pasted across regions.
 - **Candidate glyphs**: if `cands/<project>/<source>/<suffix>/<codepoint>.txt`
   exists, the right sidebar shows the current glyph and the candidate side by
   side. Press `C` to replace the current editing buffer with the selected
   candidate; the candidate itself is never modified. `cands/` is separate
   from `fonts/` and is git-ignored, so candidates never affect the build or
   font coverage.
+- **Indicator scripts**: `.rhai` files under `script/` are loaded with the
+  embedded [Rhai](https://rhai.rs/) engine. Select one in the project header
+  to mark matching cells on the font page. The script entry point is
+  `fn indicate(unicode, mapping, text) -> bool`; `unicode` is the codepoint,
+  `mapping` is a Rhai map of region to target suffix for that character, and
+  `text` is the base glyph's self-contained text format. A true result draws a
+  purple marker/border. Use the `只看标记` checkbox to show only matching
+  characters. `script/` is git-ignored; only indicate scripts are supported for
+  now.
 - **Source Han Sans phantom**: `assets/fonts/` bundles the SC/TC/HC/J/K
   variable Source Han Sans faces. Press `P` (or use the checkbox) to toggle a
   phantom glyph drawn at a fixed top-left screen position and fixed screen size

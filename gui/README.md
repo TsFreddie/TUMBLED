@@ -73,7 +73,8 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
 - **Brushes**: when editing a glyph, use the `笔刷` section and click `管理…` to
   save a rectangular part of the current glyph as a named brush. In the brush
   manager, drag a selection on the reference bitmap and click
-  `用选区更新当前笔刷` / `从选区新建`. Enable
+  `用选区更新当前笔刷` / `从选区新建`. The brush preview itself is editable:
+  left-click draws a pixel and right-click erases it. Enable
   `笔刷模式 [B]` and left-click on the canvas to stamp the saved pattern; only
   inked brush pixels are painted, so blank cells remain transparent. Brushes are
   stored per project in the ignored `gui/.state.json`.

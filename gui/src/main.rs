@@ -1159,6 +1159,7 @@ impl TumbledApp {
         let mut new_region: Option<String> = None;
         let modal_open = self.replacement_dialog.is_some()
             || self.batch_confirm.is_some()
+            || self.brush_dialog.is_some()
             || self.git_dialog.is_some()
             || self.git_restore_confirm.is_some();
         let region_key = if modal_open {
@@ -1649,6 +1650,7 @@ impl TumbledApp {
             .is_some_and(|set| set.contains(&editor.codepoint));
         let modal_open = self.replacement_dialog.is_some()
             || self.batch_confirm.is_some()
+            || self.brush_dialog.is_some()
             || self.git_dialog.is_some()
             || self.git_restore_confirm.is_some();
         let Some(project) = self.current.as_mut() else {
@@ -2656,6 +2658,7 @@ impl TumbledApp {
         let mut create_new = false;
         let mut update_selected = false;
         let mut delete_selected = false;
+        let mut brush_changed = false;
         let project = dialog.project.clone();
         let modal = egui::Modal::new(egui::Id::unique("brush_dialog")).show(ctx, |ui| {
             ui.set_width(900.0);
@@ -2760,16 +2763,21 @@ impl TumbledApp {
                             dialog.dirty = true;
                         }
                     });
-                    if let Some(brush) = dialog.brushes.get(dialog.selected) {
-                        draw_brush_preview(ui, brush, 220.0);
+                    if let Some(brush) = dialog.brushes.get_mut(dialog.selected) {
+                        if draw_brush_editor(ui, brush, 220.0) {
+                            brush_changed = true;
+                        }
                         ui.label(
                             RichText::new(format!(
-                                "{}×{} · 当前笔刷",
+                                "{}×{} · 当前笔刷 · 左键画，右键擦",
                                 brush.width, brush.height
                             ))
                             .small()
                             .color(MUTED),
                         );
+                    }
+                    if brush_changed {
+                        dialog.dirty = true;
                     }
                 });
             });
@@ -4276,7 +4284,7 @@ fn next_brush_name(brushes: &[Brush]) -> String {
     "笔刷".to_owned()
 }
 
-fn draw_brush_preview(ui: &mut egui::Ui, brush: &Brush, max_side: f32) {
+fn draw_brush_editor(ui: &mut egui::Ui, brush: &mut Brush, max_side: f32) -> bool {
     let cell = (max_side / brush.width.max(brush.height).max(1) as f32)
         .floor()
         .clamp(2.0, 12.0);
@@ -4284,21 +4292,46 @@ fn draw_brush_preview(ui: &mut egui::Ui, brush: &Brush, max_side: f32) {
         brush.width.max(1) as f32 * cell,
         brush.height.max(1) as f32 * cell,
     );
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, Color32::WHITE);
     for y in 0..brush.height {
         for x in 0..brush.width {
+            let cell_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + x as f32 * cell, rect.top() + y as f32 * cell),
+                Vec2::splat(cell),
+            );
             if brush.pixels[y * brush.width + x] {
-                painter.rect_filled(
-                    egui::Rect::from_min_size(
-                        egui::pos2(rect.left() + x as f32 * cell, rect.top() + y as f32 * cell),
-                        Vec2::splat(cell),
-                    ),
-                    0.0,
-                    Color32::BLACK,
-                );
+                painter.rect_filled(cell_rect, 0.0, Color32::BLACK);
             }
+            painter.rect_stroke(
+                cell_rect,
+                0.0,
+                Stroke::new(1.0, Color32::from_rgb(224, 227, 233)),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    let hovered_cell = ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+        if !rect.contains(pos) {
+            return None;
+        }
+        let x = ((pos.x - rect.left()) / cell).floor() as usize;
+        let y = ((pos.y - rect.top()) / cell).floor() as usize;
+        (x < brush.width && y < brush.height).then_some((x, y))
+    });
+    let mut changed = false;
+    if let Some((x, y)) = hovered_cell {
+        let primary = response.clicked_by(egui::PointerButton::Primary)
+            || (response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()));
+        let secondary = response.clicked_by(egui::PointerButton::Secondary)
+            || (response.is_pointer_button_down_on() && ui.input(|i| i.pointer.secondary_down()));
+        if primary && !brush.pixels[y * brush.width + x] {
+            brush.pixels[y * brush.width + x] = true;
+            changed = true;
+        } else if secondary && brush.pixels[y * brush.width + x] {
+            brush.pixels[y * brush.width + x] = false;
+            changed = true;
         }
     }
     painter.rect_stroke(
@@ -4307,6 +4340,8 @@ fn draw_brush_preview(ui: &mut egui::Ui, brush: &Brush, max_side: f32) {
         Stroke::new(1.0, Color32::from_rgb(190, 195, 205)),
         StrokeKind::Inside,
     );
+    response.on_hover_text("左键绘制，右键擦除");
+    changed
 }
 
 fn draw_glyph_reference_panel(

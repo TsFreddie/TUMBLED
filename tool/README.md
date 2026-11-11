@@ -40,7 +40,10 @@ The regional mapping is generated from font files in the order SC, TC, HC, J,
 K. It uses a fallback chain: TC is compared with SC; HC is compared with TC and
 then SC; J with HC, TC and SC; K with J, HC, TC and SC. A region equal to an
 earlier region maps to that region's resolved target, while equality with SC
-means no mapping.
+means no mapping. Shapes are rasterized without hinting at every TUMBLED pixel
+height (14, 18, 24, 28 and 36); a difference at any height produces a mapping.
+This avoids missing glyphs such as `芋` (U+828B), whose SC/TC outlines differ
+but happen to rasterize identically at 16x16.
 
 Run from the repository root (it reads `./build/pages.txt` and writes the
 root `./regional_mapping.json`):

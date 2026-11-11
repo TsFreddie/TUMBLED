@@ -1,6 +1,9 @@
 // Generate regional_mapping.json from SC/TC/HC/J/K font files, in that order.
 //
 // The mapping is a fallback chain, not a per-region comparison against SC:
+// Shapes are rasterized at every TUMBLED target height, and regions count as
+// different when any of those sizes differs. 16x16 alone is not enough: a
+// glyph can rasterize identically at 16 but differ at 14, 24, 28 or 36.
 //   TC same as SC                  -> no mapping (TC uses SC)
 //   HC same as TC                  -> HC maps to TC
 //   HC same as SC                  -> no mapping
@@ -15,6 +18,9 @@ import fs from "node:fs";
 import freetype from "freetype2";
 
 const REGIONS = ["SC", "TC", "HC", "J", "K"] as const;
+// The actual pixel heights of the TUMBLED font projects. A regional mapping is
+// needed if the source glyphs differ at any one of them.
+const SAMPLE_SIZES = [14, 18, 24, 28, 36] as const;
 
 interface FontSpec {
   file: string;
@@ -30,8 +36,8 @@ const parseSpec = (value: string): FontSpec => {
 };
 
 /**
- * Minimal glyph rasterizer: enough for the shape comparison used by the
- * regional mapping. It mirrors FontExtractor.convert at 16x16 MONO.
+ * Minimal glyph rasterizer for the regional mapping. It renders the same
+ * MONO bitmap shape at each TUMBLED target height.
  */
 class FontSampler {
   private readonly font: freetype.FontFace;
@@ -40,14 +46,18 @@ class FontSampler {
     this.font = freetype.NewFace(spec.file, spec.index);
   }
 
-  shape(codepoint: number): string | null {
+  shape(codepoint: number, size: number): string | null {
     const index = this.font.getCharIndex(codepoint);
     if (!index) return null;
 
     this.font.setTransform(undefined, undefined);
-    this.font.setPixelSizes(16, 16);
+    this.font.setPixelSizes(size, size);
     const glyph = this.font.loadGlyph(index, {
-      forceAutohint: true,
+      // Compare the actual outlines, not FreeType's hinting: two identical
+      // outlines can still rasterize differently under hinting, which would
+      // create false regional mappings.
+      noHinting: true,
+      forceAutohint: false,
       loadTarget: freetype.RenderMode.MONO,
       monochrome: true,
       render: true,
@@ -93,6 +103,16 @@ class FontSampler {
     }
     return lines.join("\n");
   }
+
+  signature(codepoint: number): string | null {
+    const parts: string[] = [];
+    for (const size of SAMPLE_SIZES) {
+      const shape = this.shape(codepoint, size);
+      if (shape === null) return null;
+      parts.push(shape);
+    }
+    return parts.join("\u001f");
+  }
 }
 
 const args = process.argv.slice(2).filter((arg) => !arg.startsWith("--"));
@@ -119,7 +139,7 @@ const samplers = args
   .slice(0, REGIONS.length)
   .map((arg) => new FontSampler(parseSpec(arg)));
 
-// shapes[region][codepoint] = normalized bitmap shape at 16x16
+// shapes[region][codepoint] = normalized bitmap shapes at every target height
 const shapes: Record<string, Map<number, string | null>> = {};
 for (let i = 0; i < REGIONS.length; i++) {
   const region = REGIONS[i]!;
@@ -128,7 +148,7 @@ for (let i = 0; i < REGIONS.length; i++) {
   for (const character of characters) {
     const codepoint = character.codePointAt(0);
     if (!codepoint) continue;
-    map.set(codepoint, sampler.shape(codepoint));
+    map.set(codepoint, sampler.signature(codepoint));
   }
   shapes[region] = map;
 }
@@ -142,11 +162,11 @@ const existing: { variants?: Record<string, Record<string, string>> } | null = (
     return null;
   }
 })();
-const weakTargets = new Set<string>();
+const weakTargets = new Map<string, string>();
 for (const [codepoint, regions] of Object.entries(existing?.variants ?? {})) {
   for (const [region, target] of Object.entries(regions)) {
     if (target.endsWith("-")) {
-      weakTargets.add(`${codepoint}:${region}:${target.slice(0, -1)}`);
+      weakTargets.set(`${codepoint}:${region}`, target.slice(0, -1));
     }
   }
 }
@@ -202,12 +222,21 @@ for (const character of characters) {
   if (Object.keys(targets).length > 0) {
     const resolved: Record<string, string> = { ...targets };
     for (const region of Object.keys(resolved)) {
-      const target = resolved[region]!;
-      if (weakTargets.has(`${codepoint}:${region}:${target}`)) {
-        resolved[region] = `${target}-`;
+      if (weakTargets.has(`${codepoint}:${region}`)) {
+        resolved[region] = `${resolved[region]!}-`;
       }
     }
     result.variants[codepoint] = resolved;
+  }
+}
+
+// Keep manually reviewed weak entries even if the new comparison does not
+// produce a mapping for that codepoint any more.
+for (const [key, target] of weakTargets) {
+  const [codepoint, region] = key.split(":") as [string, string];
+  const variants = (result.variants[codepoint] ??= {});
+  if (variants[region] === undefined) {
+    variants[region] = `${target}-`;
   }
 }
 

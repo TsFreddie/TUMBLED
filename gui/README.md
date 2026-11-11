@@ -70,6 +70,13 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
   `Ctrl+Z` undoes and `Ctrl+Shift+Z` redoes glyph edits (pixel strokes,
   metrics, paste, candidate replacement, and `T` replacement); history is kept
   per regional variant while the editor is open.
+- **Brushes**: when editing a glyph, use the `笔刷` section and click `管理…` to
+  save a rectangular part of the current glyph as a named brush. In the brush
+  manager, drag a selection on the reference bitmap and click
+  `用选区更新当前笔刷` / `从选区新建`. Enable
+  `笔刷模式 [B]` and left-click on the canvas to stamp the saved pattern; only
+  inked brush pixels are painted, so blank cells remain transparent. Brushes are
+  stored per project in the ignored `gui/.state.json`.
 - **Candidate glyphs**: if `cands/<project>/<source>/<suffix>/<codepoint>.txt`
   exists, the right sidebar shows the current glyph and the candidate side by
   side. Press `C` to replace the current editing buffer with the selected
@@ -78,7 +85,9 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
   font coverage.
 - **Indicator scripts**: `.rhai` files under `script/` are loaded with the
   embedded [Rhai](https://rhai.rs/) engine. Select one in the project header
-  to mark matching cells on the font page. The script entry point is
+  to mark matching cells on the font page. The local `script/erdao.rhai`
+  filter (183 codepoints in the current page set) lists characters containing
+  the 耳刀旁 radical `阝`/`⻖`/`⻏`. The script entry point is
   `fn indicate(unicode, mapping, text) -> bool`; `unicode` is the codepoint,
   `mapping` is a Rhai map of region to target suffix for that character, and
   `text` is the base glyph's self-contained text format. A true result draws a

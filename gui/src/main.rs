@@ -1,3 +1,4 @@
+mod brush;
 mod candidates;
 mod git;
 mod ignore;
@@ -7,6 +8,7 @@ mod regional;
 mod replacement;
 mod scripts;
 
+use brush::Brush;
 use candidates::CandidateStore;
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Vec2,
@@ -39,6 +41,10 @@ struct UiPrefs {
     active_replacements: HashMap<String, usize>,
     #[serde(default)]
     bookmarks: HashMap<String, BTreeSet<u32>>,
+    #[serde(default)]
+    brushes: HashMap<String, Vec<Brush>>,
+    #[serde(default)]
+    active_brushes: HashMap<String, usize>,
 }
 
 #[derive(Clone)]
@@ -85,7 +91,10 @@ struct TumbledApp {
     active_replacements: HashMap<String, usize>,
     bookmarks: HashMap<String, BTreeSet<u32>>,
     only_bookmarks: bool,
+    brushes: HashMap<String, Vec<Brush>>,
+    active_brushes: HashMap<String, usize>,
     replacement_dialog: Option<ReplacementDialog>,
+    brush_dialog: Option<BrushDialog>,
     batch_confirm: Option<BatchConfirm>,
     git_dialog: Option<GitDialog>,
     git_restore_confirm: Option<GitRestoreConfirm>,
@@ -200,6 +209,16 @@ struct ReplacementDialog {
     selected: usize,
     brush: CellState,
     reference: Option<GlyphReference>,
+    dirty: bool,
+    needs_save: bool,
+}
+
+struct BrushDialog {
+    project: String,
+    brushes: Vec<Brush>,
+    selected: usize,
+    name: String,
+    reference: GlyphReference,
     dirty: bool,
     needs_save: bool,
 }
@@ -381,6 +400,8 @@ struct GlyphEditor {
     drag_value: Option<bool>,
     last_cell: Option<(i32, i32)>,
     panning: bool,
+    brush_mode: bool,
+    last_brush_cell: Option<(i32, i32)>,
     undo_stack: Vec<HistorySnapshot>,
     redo_stack: Vec<HistorySnapshot>,
 }
@@ -408,6 +429,8 @@ impl GlyphEditor {
             drag_value: None,
             last_cell: None,
             panning: false,
+            brush_mode: false,
+            last_brush_cell: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -433,6 +456,7 @@ impl GlyphEditor {
         self.redo_stack = snapshot.redo_stack;
         self.drag_value = None;
         self.last_cell = None;
+        self.last_brush_cell = None;
         self.panning = false;
     }
 
@@ -482,6 +506,7 @@ impl GlyphEditor {
         self.dirty = previous.dirty;
         self.drag_value = None;
         self.last_cell = None;
+        self.last_brush_cell = None;
         self.panning = false;
         true
     }
@@ -495,6 +520,7 @@ impl GlyphEditor {
         self.dirty = next.dirty;
         self.drag_value = None;
         self.last_cell = None;
+        self.last_brush_cell = None;
         self.panning = false;
         true
     }
@@ -589,6 +615,13 @@ impl TumbledApp {
         let replacements = prefs.replacements;
         let active_replacements = prefs.active_replacements;
         let bookmarks = prefs.bookmarks;
+        for brushes in prefs.brushes.values_mut() {
+            for brush in brushes {
+                brush.sanitize();
+            }
+        }
+        let brushes = prefs.brushes;
+        let active_brushes = prefs.active_brushes;
         let status = if projects.is_empty() {
             format!("在 {} 下没有找到字体项目", root.display())
         } else {
@@ -617,7 +650,10 @@ impl TumbledApp {
             active_replacements,
             bookmarks,
             only_bookmarks: false,
+            brushes,
+            active_brushes,
             replacement_dialog: None,
+            brush_dialog: None,
             batch_confirm: None,
             git_dialog: None,
             git_restore_confirm: None,
@@ -686,6 +722,8 @@ impl TumbledApp {
                 replacements: self.replacements.clone(),
                 active_replacements: self.active_replacements.clone(),
                 bookmarks: self.bookmarks.clone(),
+                brushes: self.brushes.clone(),
+                active_brushes: self.active_brushes.clone(),
             },
         )
     }
@@ -710,6 +748,20 @@ impl TumbledApp {
         pairs.get(index).cloned()
     }
 
+    fn active_brush_index(&self, project: &str, brush_count: usize) -> Option<usize> {
+        if brush_count == 0 {
+            None
+        } else {
+            Some(
+                self.active_brushes
+                    .get(project)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(brush_count - 1),
+            )
+        }
+    }
+
     fn open_replacement_dialog(&mut self, project: &str, reference: Option<GlyphReference>) {
         let mut pairs = self.replacements.get(project).cloned().unwrap_or_default();
         let mut selected = self.active_pair_index(project, pairs.len()).unwrap_or(0);
@@ -726,6 +778,37 @@ impl TumbledApp {
             brush: CellState::Present,
             reference,
             dirty,
+            needs_save: false,
+        });
+    }
+
+    fn open_brush_dialog(&mut self) {
+        let Some(project) = self.current.as_ref() else {
+            return;
+        };
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let brushes = self.brushes.get(&project.name).cloned().unwrap_or_default();
+        let selected = self
+            .active_brush_index(&project.name, brushes.len())
+            .unwrap_or(0);
+        let name = brushes
+            .get(selected)
+            .map(|brush| brush.name.clone())
+            .unwrap_or_else(|| next_brush_name(&brushes));
+        let reference = GlyphReference::new(
+            editor.codepoint,
+            editor.region.clone(),
+            editor.glyph.clone(),
+        );
+        self.brush_dialog = Some(BrushDialog {
+            project: project.name.clone(),
+            brushes,
+            selected,
+            name,
+            reference,
+            dirty: false,
             needs_save: false,
         });
     }
@@ -1551,6 +1634,12 @@ impl TumbledApp {
             .unwrap_or(0);
         let initial_replacement = selected_replacement;
         let mut active_replacement = replacement_pairs.get(selected_replacement).cloned();
+        let brush_list = self.brushes.get(&project_name).cloned().unwrap_or_default();
+        let mut selected_brush = self
+            .active_brush_index(&project_name, brush_list.len())
+            .unwrap_or(0);
+        let initial_brush = selected_brush;
+        let mut open_brush_editor = false;
         let mut open_pair_editor = false;
         let mut open_git = false;
         let mut bookmark_toggle = false;
@@ -1760,6 +1849,59 @@ impl TumbledApp {
                         } else {
                             ui.label(RichText::new("T：没有可应用的替换对").small().color(MUTED));
                         }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label("笔刷");
+                            if brush_list.is_empty() {
+                                ui.label(RichText::new("（无）").small().color(MUTED));
+                            } else {
+                                egui::ComboBox::from_id_salt("editor_active_brush")
+                                    .selected_text(brush_list[selected_brush].display_name())
+                                    .width(105.0)
+                                    .show_ui(ui, |ui| {
+                                        for (index, brush) in brush_list.iter().enumerate() {
+                                            ui.selectable_value(
+                                                &mut selected_brush,
+                                                index,
+                                                format!(
+                                                    "{}  {}×{}",
+                                                    brush.display_name(),
+                                                    brush.width,
+                                                    brush.height
+                                                ),
+                                            );
+                                        }
+                                    });
+                            }
+                            if ui
+                                .button("管理…")
+                                .on_hover_text("从当前字形框选并保存为笔刷")
+                                .clicked()
+                            {
+                                open_brush_editor = true;
+                            }
+                        });
+                        if let Some(brush) = brush_list.get(selected_brush) {
+                            ui.checkbox(
+                                &mut editor.brush_mode,
+                                format!(
+                                    "笔刷模式 [B] · {}×{} · 左键盖章",
+                                    brush.width, brush.height
+                                ),
+                            );
+                            ui.label(
+                                RichText::new("笔刷只绘制黑色像素；空白单元格保持原样。")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("还没有笔刷，点击「管理…」从当前字形框选。")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        }
                         if ui
                             .button(if bookmarked {
                                 "★ 已在书签"
@@ -1963,6 +2105,12 @@ impl TumbledApp {
             active_replacement = replacement_pairs.get(selected_replacement).cloned();
             prefs_dirty = true;
         }
+        if !brush_list.is_empty() && selected_brush != initial_brush {
+            self.active_brushes
+                .insert(project_name.clone(), selected_brush);
+            prefs_dirty = true;
+        }
+        let active_brush = brush_list.get(selected_brush).cloned();
         if bookmark_toggle {
             let set = self.bookmarks.entry(project_name.clone()).or_default();
             if set.remove(&editor.codepoint) {
@@ -2000,6 +2148,7 @@ impl TumbledApp {
                 &editor_region,
                 phantom_available,
                 !modal_open,
+                active_brush.as_ref(),
             );
         });
 
@@ -2074,6 +2223,21 @@ impl TumbledApp {
             if phantom_available && ui.input(|i| i.key_pressed(egui::Key::P)) {
                 editor.show_phantom = !editor.show_phantom;
                 phantom_changed = true;
+            }
+            if !command
+                && !ui.ctx().egui_wants_keyboard_input()
+                && ui.input(|i| i.key_pressed(egui::Key::B))
+            {
+                if active_brush.is_some() {
+                    editor.brush_mode = !editor.brush_mode;
+                    self.status = if editor.brush_mode {
+                        "笔刷模式：左键盖章，右键仍可擦除".to_owned()
+                    } else {
+                        "已退出笔刷模式".to_owned()
+                    };
+                } else {
+                    self.status = "还没有笔刷，点击「管理…」创建".to_owned();
+                }
             }
             if phantom_changed {
                 self.show_phantom = editor.show_phantom;
@@ -2226,6 +2390,9 @@ impl TumbledApp {
             let _ = self.save_ui_prefs();
         }
         self.editor = Some(editor);
+        if open_brush_editor {
+            self.open_brush_dialog();
+        }
         if open_git {
             self.open_editor_git_dialog();
         }
@@ -2315,7 +2482,12 @@ impl TumbledApp {
                     let mut capture_source = false;
                     let mut capture_target = false;
                     if let Some(reference) = dialog.reference.as_mut() {
-                        let captured = draw_glyph_reference_panel(ui, reference);
+                        let captured = draw_glyph_reference_panel(
+                            ui,
+                            reference,
+                            "匹配 ← 选区",
+                            Some("替换 ← 选区"),
+                        );
                         capture_source = captured.0;
                         capture_target = captured.1;
                         ui.separator();
@@ -2473,6 +2645,207 @@ impl TumbledApp {
             self.replacement_dialog = None;
         } else {
             self.replacement_dialog = Some(dialog);
+        }
+    }
+
+    fn draw_brush_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.brush_dialog.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut create_new = false;
+        let mut update_selected = false;
+        let mut delete_selected = false;
+        let project = dialog.project.clone();
+        let modal = egui::Modal::new(egui::Id::unique("brush_dialog")).show(ctx, |ui| {
+            ui.set_width(900.0);
+            ui.horizontal(|ui| {
+                ui.heading("笔刷");
+                ui.label(RichText::new(format!("字体：{project}")).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("完成").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "笔刷保存点阵区域，可重复盖到任意字形上。框选时从当前编辑字形读取（包含未保存修改），空白区域保持透明。",
+                )
+                .small()
+                .color(MUTED),
+            );
+            ui.separator();
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(190.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("从选区新建").clicked() {
+                            create_new = true;
+                        }
+                        if ui
+                            .add_enabled(!dialog.brushes.is_empty(), egui::Button::new("删除"))
+                            .clicked()
+                        {
+                            delete_selected = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(470.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if dialog.brushes.is_empty() {
+                                ui.label(
+                                    RichText::new("还没有笔刷，在右侧框选区域后新建。")
+                                        .small()
+                                        .color(MUTED),
+                                );
+                            }
+                            for (index, brush) in dialog.brushes.iter().enumerate() {
+                                let label = format!(
+                                    "{}. {}  {}×{}",
+                                    index + 1,
+                                    brush.display_name(),
+                                    brush.width,
+                                    brush.height
+                                );
+                                if ui
+                                    .selectable_label(dialog.selected == index, label)
+                                    .clicked()
+                                {
+                                    dialog.selected = index;
+                                    dialog.name = brush.name.clone();
+                                    dialog.dirty = true;
+                                }
+                            }
+                        });
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    if dialog.selected >= dialog.brushes.len() {
+                        dialog.selected = dialog.brushes.len().saturating_sub(1);
+                    }
+                    let action_label = if dialog.brushes.is_empty() {
+                        "用选区新建笔刷"
+                    } else {
+                        "用选区更新当前笔刷"
+                    };
+                    let captured = draw_glyph_reference_panel(
+                        ui,
+                        &mut dialog.reference,
+                        action_label,
+                        None,
+                    );
+                    if captured.0 {
+                        if dialog.brushes.is_empty() {
+                            create_new = true;
+                        } else {
+                            update_selected = true;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("名称");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut dialog.name)
+                                    .desired_width(240.0),
+                            )
+                            .changed()
+                        {
+                            if let Some(brush) = dialog.brushes.get_mut(dialog.selected) {
+                                brush.name = dialog.name.clone();
+                            }
+                            dialog.dirty = true;
+                        }
+                    });
+                    if let Some(brush) = dialog.brushes.get(dialog.selected) {
+                        draw_brush_preview(ui, brush, 220.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}×{} · 当前笔刷",
+                                brush.width, brush.height
+                            ))
+                            .small()
+                            .color(MUTED),
+                        );
+                    }
+                });
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+
+        if create_new {
+            let requested = dialog.name.trim();
+            let name = if requested.is_empty()
+                || dialog.brushes.iter().any(|brush| brush.name == requested)
+            {
+                next_brush_name(&dialog.brushes)
+            } else {
+                requested.to_owned()
+            };
+            let mut brush = brush_from_reference(&name, &dialog.reference);
+            brush.name = name.clone();
+            dialog.brushes.push(brush);
+            dialog.selected = dialog.brushes.len() - 1;
+            dialog.name = name;
+            dialog.dirty = true;
+        }
+        if update_selected {
+            let mut brush = brush_from_reference(&dialog.name, &dialog.reference);
+            if dialog.name.trim().is_empty() {
+                brush.name = next_brush_name(&dialog.brushes);
+                dialog.name = brush.name.clone();
+            }
+            if let Some(existing) = dialog.brushes.get_mut(dialog.selected) {
+                *existing = brush;
+            } else {
+                dialog.brushes.push(brush);
+                dialog.selected = dialog.brushes.len() - 1;
+            }
+            dialog.dirty = true;
+        }
+        if delete_selected && !dialog.brushes.is_empty() {
+            dialog.brushes.remove(dialog.selected);
+            dialog.selected = dialog.selected.min(dialog.brushes.len().saturating_sub(1));
+            dialog.name = dialog
+                .brushes
+                .get(dialog.selected)
+                .map(|brush| brush.name.clone())
+                .unwrap_or_else(|| next_brush_name(&dialog.brushes));
+            dialog.dirty = true;
+        }
+
+        if dialog.dirty {
+            if dialog.brushes.is_empty() {
+                self.brushes.remove(&project);
+                self.active_brushes.remove(&project);
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.brush_mode = false;
+                }
+            } else {
+                if dialog.selected >= dialog.brushes.len() {
+                    dialog.selected = dialog.brushes.len() - 1;
+                }
+                self.brushes.insert(project.clone(), dialog.brushes.clone());
+                self.active_brushes.insert(project.clone(), dialog.selected);
+            }
+            dialog.dirty = false;
+            dialog.needs_save = true;
+        }
+        if dialog.needs_save && (!ctx.input(|i| i.pointer.any_down()) || close) {
+            if let Err(err) = self.save_ui_prefs() {
+                self.status = format!("保存用户设置失败：{err}");
+            }
+            dialog.needs_save = false;
+        }
+        if close {
+            self.brush_dialog = None;
+        } else {
+            self.brush_dialog = Some(dialog);
         }
     }
 
@@ -3069,6 +3442,7 @@ impl eframe::App for TumbledApp {
             self.draw_home(ui);
         }
         self.draw_replacement_modal(ui.ctx());
+        self.draw_brush_modal(ui.ctx());
         self.draw_batch_confirm(ui.ctx());
         self.draw_git_modal(ui.ctx());
         self.draw_git_restore_confirm(ui.ctx());
@@ -3514,6 +3888,7 @@ fn draw_editor_canvas(
     region: &str,
     phantom_available: bool,
     interactive: bool,
+    brush: Option<&Brush>,
 ) {
     let units_h = (project.height + project.height / 2).max(1) as f32;
     let min_w = (project.default_advance + 8).max(project.height).max(16) as f32;
@@ -3535,6 +3910,7 @@ fn draw_editor_canvas(
         editor.panning = false;
         editor.drag_value = None;
         editor.last_cell = None;
+        editor.last_brush_cell = None;
     } else {
         let middle_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
         let middle_down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle));
@@ -3726,6 +4102,20 @@ fn draw_editor_canvas(
                 Vec2::splat(cell),
             );
             painter.rect_stroke(cell_rect, 0.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+            if editor.brush_mode
+                && let Some(brush) = brush
+            {
+                let brush_rect = egui::Rect::from_min_size(
+                    cell_rect.min,
+                    Vec2::new(brush.width as f32 * cell, brush.height as f32 * cell),
+                );
+                painter.rect_stroke(
+                    brush_rect,
+                    0.0,
+                    Stroke::new(2.0, ORANGE),
+                    StrokeKind::Inside,
+                );
+            }
         }
     }
 
@@ -3737,12 +4127,25 @@ fn draw_editor_canvas(
         let active_down = primary_down || secondary_down;
 
         if let Some((x, y)) = hover_cell {
-            if (primary_pressed || secondary_pressed)
-                && x >= 0
-                && y >= 0
-                && (x as f32) < units_w
-                && (y as f32) < units_h
+            let in_bounds = x >= 0 && y >= 0 && (x as f32) < units_w && (y as f32) < units_h;
+            if in_bounds
+                && editor.brush_mode
+                && let Some(brush) = brush
             {
+                if primary_pressed {
+                    editor.record_history();
+                }
+                if primary_pressed || (primary_down && editor.last_brush_cell != Some((x, y))) {
+                    brush.stamp(&mut editor.glyph, x, y);
+                    editor.last_brush_cell = Some((x, y));
+                    editor.dirty = true;
+                }
+                if secondary_pressed {
+                    editor.record_history();
+                    editor.glyph.set_pixel(x, y, false);
+                    editor.dirty = true;
+                }
+            } else if in_bounds && (primary_pressed || secondary_pressed) {
                 editor.record_history();
                 let value = if secondary_pressed {
                     false
@@ -3753,23 +4156,29 @@ fn draw_editor_canvas(
                 editor.last_cell = None;
                 editor.dirty = true;
             }
-            if active_down {
-                if let Some(value) = editor.drag_value {
-                    if editor.last_cell != Some((x, y)) {
-                        editor.glyph.set_pixel(x, y, value);
-                        editor.last_cell = Some((x, y));
-                        editor.dirty = true;
-                    }
-                }
+            if in_bounds
+                && !editor.brush_mode
+                && active_down
+                && let Some(value) = editor.drag_value
+                && editor.last_cell != Some((x, y))
+            {
+                editor.glyph.set_pixel(x, y, value);
+                editor.last_cell = Some((x, y));
+                editor.dirty = true;
             }
+        }
+        if !primary_down {
+            editor.last_brush_cell = None;
         }
         if !active_down {
             editor.drag_value = None;
             editor.last_cell = None;
+            editor.last_brush_cell = None;
         }
     } else {
         editor.drag_value = None;
         editor.last_cell = None;
+        editor.last_brush_cell = None;
     }
 }
 
@@ -3840,7 +4249,72 @@ fn apply_pair_to_project(
     Ok(stats)
 }
 
-fn draw_glyph_reference_panel(ui: &mut egui::Ui, reference: &mut GlyphReference) -> (bool, bool) {
+fn brush_from_reference(name: &str, reference: &GlyphReference) -> Brush {
+    let selection = reference.selection;
+    let mut brush = Brush::from_glyph_region(
+        &reference.glyph,
+        selection.x0,
+        selection.y0,
+        selection.x1,
+        selection.y1,
+    );
+    brush.name = name.to_owned();
+    brush.sanitize();
+    brush
+}
+
+fn next_brush_name(brushes: &[Brush]) -> String {
+    for index in 1..=usize::MAX {
+        let candidate = format!("笔刷 {index}");
+        if !brushes
+            .iter()
+            .any(|brush| brush.display_name() == candidate.as_str())
+        {
+            return candidate;
+        }
+    }
+    "笔刷".to_owned()
+}
+
+fn draw_brush_preview(ui: &mut egui::Ui, brush: &Brush, max_side: f32) {
+    let cell = (max_side / brush.width.max(brush.height).max(1) as f32)
+        .floor()
+        .clamp(2.0, 12.0);
+    let size = Vec2::new(
+        brush.width.max(1) as f32 * cell,
+        brush.height.max(1) as f32 * cell,
+    );
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, Color32::WHITE);
+    for y in 0..brush.height {
+        for x in 0..brush.width {
+            if brush.pixels[y * brush.width + x] {
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.left() + x as f32 * cell, rect.top() + y as f32 * cell),
+                        Vec2::splat(cell),
+                    ),
+                    0.0,
+                    Color32::BLACK,
+                );
+            }
+        }
+    }
+    painter.rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, Color32::from_rgb(190, 195, 205)),
+        StrokeKind::Inside,
+    );
+}
+
+fn draw_glyph_reference_panel(
+    ui: &mut egui::Ui,
+    reference: &mut GlyphReference,
+    source_label: &str,
+    target_label: Option<&str>,
+) -> (bool, bool) {
     let mut capture_source = false;
     let mut capture_target = false;
     ui.horizontal(|ui| {
@@ -3959,10 +4433,12 @@ fn draw_glyph_reference_panel(ui: &mut egui::Ui, reference: &mut GlyphReference)
                 .small()
                 .color(MUTED),
             );
-            if ui.button("匹配 ← 选区").clicked() {
+            if ui.button(source_label).clicked() {
                 capture_source = true;
             }
-            if ui.button("替换 ← 选区").clicked() {
+            if let Some(label) = target_label
+                && ui.button(label).clicked()
+            {
                 capture_target = true;
             }
             if ui.button("全选").clicked() {

@@ -187,8 +187,11 @@ current glyph as a starting pattern, and can be applied to every glyph in a
 project or to the current editor buffer with `T`; they are stored in the
 ignored `gui/.state.json`, not in the font files. Glyph edits support
 `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo; bookmarks are also kept in
-`gui/.state.json` and can be filtered with `只看书签`. The project and glyph
-editor headers expose `Git 历史…`, which shows the working-tree status and
+`gui/.state.json` and can be filtered with `只看书签`. The editor also has
+reusable bitmap brushes: save a selected part of a glyph as a named stamp, then
+turn on brush mode and left-click to paint it onto other glyphs. Brushes live in
+`gui/.state.json`. The project and glyph editor headers expose `Git 历史…`,
+which shows the working-tree status and
 project/glyph commit history, previews current versus historical glyph bitmaps,
 and can restore a version into the editor or (from the project dialog) back to
 the working tree.

@@ -130,6 +130,20 @@ mod tests {
     }
 
     #[test]
+    fn erdao_script_if_present() {
+        let root = Path::new("..");
+        if !root.join("script/erdao.rhai").exists() {
+            return;
+        }
+        let store = ScriptStore::load(root);
+        let mapping = BTreeMap::new();
+        assert!(store.indicate("erdao", 0x9648, &mapping, ""));
+        assert!(store.indicate("erdao", 0x90E8, &mapping, ""));
+        assert!(store.indicate("erdao", 0x9633, &mapping, ""));
+        assert!(!store.indicate("erdao", 0x4E00, &mapping, ""));
+    }
+
+    #[test]
     fn shui_and_jiaosi_if_present() {
         let root = Path::new("..");
         if !root.join("script/shui.rhai").exists() {

@@ -100,6 +100,17 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
   the selected pixels into the pattern. This reads the current editing buffer,
   including unsaved changes. Pairs are saved in `gui/.state.json` (ignored by
   git), keyed by font project.
+- **Git history**: the project header's `Git 历史…` button opens the repository
+  history filtered to that font project; the editor header's button opens the
+  history of the current glyph file. The modal shows the current branch/HEAD,
+  working-tree changes for the scope, the commit list, and the files changed by
+  the selected commit. For glyph files it previews the current working-tree
+  bitmap and the selected commit's bitmap side by side, with a pixel-difference
+  count. `恢复到编辑器` loads a historical version into the editing buffer
+  (recorded in undo history, not saved until `Ctrl+S`/closing the editor); the
+  project dialog can also restore any selected file directly to the working
+  tree after a confirmation. This uses the system `git` executable, so no
+  extra Rust dependency is required.
 - **Source Han Sans phantom**: `assets/fonts/` bundles the SC/TC/HC/J/K
   variable Source Han Sans faces. Press `P` (or use the checkbox) to toggle a
   phantom glyph drawn at a fixed top-left screen position and fixed screen size

@@ -1,4 +1,5 @@
 mod candidates;
+mod git;
 mod ignore;
 mod model;
 mod pages;
@@ -10,6 +11,7 @@ use candidates::CandidateStore;
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
+use git::{GitCommit, GitFileChange, GitStatusEntry};
 use model::{FontProject, Glyph, ProjectEntry, find_project_root, scan_projects};
 use pages::{Page, PageCategory, load_pages};
 use regional::RegionalMapping;
@@ -85,6 +87,8 @@ struct TumbledApp {
     only_bookmarks: bool,
     replacement_dialog: Option<ReplacementDialog>,
     batch_confirm: Option<BatchConfirm>,
+    git_dialog: Option<GitDialog>,
+    git_restore_confirm: Option<GitRestoreConfirm>,
     current_page: usize,
     editor: Option<GlyphEditor>,
     status: String,
@@ -221,6 +225,145 @@ struct BatchConfirm {
     base: BatchStats,
     regional: BatchStats,
     include_regional: bool,
+}
+
+#[derive(Clone, Debug)]
+struct GitScope {
+    path: String,
+    codepoint: u32,
+    suffix: Option<String>,
+}
+
+struct GitDialog {
+    project: String,
+    repo: PathBuf,
+    scope: Option<GitScope>,
+    path_filter: Option<String>,
+    head: git::GitHead,
+    status: Vec<GitStatusEntry>,
+    commits: Vec<GitCommit>,
+    selected_commit: usize,
+    changes: Vec<GitFileChange>,
+    selected_change: usize,
+    current_bytes: Option<Vec<u8>>,
+    version_bytes: Option<Vec<u8>>,
+    load_error: Option<String>,
+}
+
+impl GitDialog {
+    fn open(
+        project: String,
+        repo: PathBuf,
+        scope: Option<GitScope>,
+        path_filter: Option<String>,
+    ) -> Result<Self, String> {
+        let head = git::head(&repo)?;
+        let mut status = git::status(&repo)?;
+        if let Some(filter) = path_filter.as_deref() {
+            let prefix = format!("{filter}/");
+            status.retain(|entry| {
+                entry.path == filter
+                    || entry.path.starts_with(&prefix)
+                    || entry
+                        .original_path
+                        .as_deref()
+                        .is_some_and(|original| original == filter || original.starts_with(&prefix))
+            });
+        }
+        let commits = git::log(&repo, path_filter.as_deref(), 200)?;
+        let mut dialog = Self {
+            project,
+            repo,
+            scope,
+            path_filter,
+            head,
+            status,
+            commits,
+            selected_commit: 0,
+            changes: Vec::new(),
+            selected_change: 0,
+            current_bytes: None,
+            version_bytes: None,
+            load_error: None,
+        };
+        dialog.reload_commit()?;
+        Ok(dialog)
+    }
+
+    fn selected_commit(&self) -> Option<&GitCommit> {
+        self.commits.get(self.selected_commit)
+    }
+
+    fn selected_path(&self) -> Option<&str> {
+        if let Some(scope) = &self.scope {
+            Some(&scope.path)
+        } else {
+            self.changes
+                .get(self.selected_change)
+                .map(|change| change.path.as_str())
+        }
+    }
+
+    fn reload_commit(&mut self) -> Result<(), String> {
+        self.changes = if let Some(scope) = &self.scope {
+            vec![GitFileChange {
+                status: String::new(),
+                path: scope.path.clone(),
+                original_path: None,
+            }]
+        } else if let Some(commit) = self.selected_commit() {
+            let mut changes = git::changed_files(&self.repo, &commit.hash)?;
+            if let Some(filter) = &self.path_filter {
+                let prefix = format!("{filter}/");
+                changes.retain(|change| {
+                    change.path == *filter
+                        || change.path.starts_with(&prefix)
+                        || change.original_path.as_deref().is_some_and(|original| {
+                            original == filter || original.starts_with(&prefix)
+                        })
+                });
+            }
+            // Put glyph files first so the project history lands on a bitmap
+            // comparison rather than font.json whenever possible.
+            changes.sort_by_key(|change| git::parse_glyph_path(&change.path).is_none());
+            changes
+        } else {
+            Vec::new()
+        };
+        self.selected_change = 0;
+        self.load_preview()
+    }
+
+    fn load_preview(&mut self) -> Result<(), String> {
+        self.current_bytes = None;
+        self.version_bytes = None;
+        let Some(path) = self.selected_path().map(str::to_owned) else {
+            return Ok(());
+        };
+        self.current_bytes = git::current_file(&self.repo, &path)?;
+        if let Some(commit) = self.selected_commit() {
+            self.version_bytes = git::file_at(&self.repo, &commit.hash, &path)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct GitRestoreRequest {
+    project: String,
+    rel_path: String,
+    short: String,
+    bytes: Vec<u8>,
+}
+
+struct GitRestoreConfirm {
+    project: String,
+    project_dir: PathBuf,
+    repo: PathBuf,
+    rel_path: String,
+    commit: String,
+    short: String,
+    error: Option<String>,
 }
 
 struct GlyphEditor {
@@ -476,6 +619,8 @@ impl TumbledApp {
             only_bookmarks: false,
             replacement_dialog: None,
             batch_confirm: None,
+            git_dialog: None,
+            git_restore_confirm: None,
             current_page: 0,
             editor: None,
             status,
@@ -602,6 +747,165 @@ impl TumbledApp {
             regional,
             include_regional: true,
         });
+    }
+
+    fn open_project_git_dialog(&mut self) {
+        let Some(project) = self.current.as_ref() else {
+            return;
+        };
+        let project_name = project.name.clone();
+        let result = git::discover(&project.dir).and_then(|repo| {
+            let path_filter = git::relative_path(&repo, &project.dir)?;
+            GitDialog::open(project_name, repo, None, Some(path_filter))
+        });
+        match result {
+            Ok(dialog) => {
+                self.status = "已打开 Git 历史".to_owned();
+                self.git_dialog = Some(dialog);
+            }
+            Err(err) => self.status = format!("打开 Git 历史失败：{err}"),
+        }
+    }
+
+    fn open_editor_git_dialog(&mut self) {
+        let Some(project) = self.current.as_ref() else {
+            return;
+        };
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let path = match editor.suffix.as_deref() {
+            Some(suffix) => project.regional_glyph_path(editor.codepoint, suffix),
+            None => project.glyph_path(editor.codepoint),
+        };
+        let result = git::discover(&project.dir).and_then(|repo| {
+            let rel_path = git::relative_path(&repo, &path)?;
+            let filter = rel_path.clone();
+            let scope = GitScope {
+                path: rel_path,
+                codepoint: editor.codepoint,
+                suffix: editor.suffix.clone(),
+            };
+            GitDialog::open(project.name.clone(), repo, Some(scope), Some(filter))
+        });
+        match result {
+            Ok(dialog) => {
+                self.status = format!("已打开 U+{:04X} 的 Git 历史", editor.codepoint);
+                self.git_dialog = Some(dialog);
+            }
+            Err(err) => self.status = format!("打开 Git 历史失败：{err}"),
+        }
+    }
+
+    fn region_for_glyph_suffix(&self, codepoint: u32, suffix: &str, height: i32) -> String {
+        for region in ["SC", "TC", "HC", "J", "K"] {
+            if self
+                .regional
+                .suffix_for(codepoint, region, height)
+                .is_some_and(|value| value == suffix)
+            {
+                return region.to_owned();
+            }
+        }
+        suffix.to_owned()
+    }
+
+    fn restore_git_to_editor(&mut self, request: &GitRestoreRequest) -> Result<(), String> {
+        let Some(project) = self.current.as_ref() else {
+            return Err("没有打开的字体项目".to_owned());
+        };
+        if project.name != request.project {
+            return Err("当前字体项目已经切换".to_owned());
+        }
+        let project_name = project.name.clone();
+        let project_height = project.height;
+        let info = git::parse_glyph_path(&request.rel_path)
+            .ok_or_else(|| format!("不是字形文件：{}", request.rel_path))?;
+        let text = std::str::from_utf8(&request.bytes)
+            .map_err(|err| format!("历史字形不是 UTF-8：{err}"))?;
+        let glyph = Glyph::from_text(text)?;
+        let had_editor = self.editor.is_some();
+
+        if let Some(editor) = self.editor.as_mut() {
+            if editor.codepoint != info.codepoint || editor.suffix != info.suffix {
+                return Err("当前编辑器打开的是另一个字形".to_owned());
+            }
+            editor.record_history();
+            editor.glyph = glyph.clone();
+            editor.dirty = true;
+        } else {
+            let region = match info.suffix.as_deref() {
+                None => self.regional.base.clone(),
+                Some(suffix) => {
+                    self.region_for_glyph_suffix(info.codepoint, suffix, project_height)
+                }
+            };
+            let mut editor = GlyphEditor::new(
+                info.codepoint,
+                region,
+                info.suffix.clone(),
+                glyph,
+                self.show_phantom,
+            );
+            editor.dirty = true;
+            self.editor = Some(editor);
+            if let Some((index, _)) = self
+                .pages
+                .iter()
+                .enumerate()
+                .find(|(_, page)| page.codepoints.contains(&info.codepoint))
+            {
+                self.current_page = index;
+            }
+        }
+        self.last_glyph = Some(LastGlyph {
+            project: project_name,
+            page: self.current_page,
+            codepoint: info.codepoint,
+        });
+        self.status = if had_editor {
+            format!(
+                "已将 {} 的 {} 版本载入编辑器（Ctrl+Z 可撤销；保存或关闭时写入）",
+                request.rel_path, request.short
+            )
+        } else {
+            format!(
+                "已用 {} 的 {} 版本打开编辑器（保存或关闭时写入）",
+                request.rel_path, request.short
+            )
+        };
+        Ok(())
+    }
+
+    fn restore_git_to_disk(&mut self, request: &GitRestoreConfirm) -> Result<(), String> {
+        if self.editor.is_some() {
+            return Err("请先返回字体页面，再直接恢复文件".to_owned());
+        }
+        let bytes = git::file_at(&request.repo, &request.commit, &request.rel_path)?
+            .ok_or_else(|| format!("{} 在 {} 中不存在", request.rel_path, request.short))?;
+        git::restore_file(&request.repo, &request.rel_path, &bytes)?;
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|project| project.name == request.project)
+        {
+            let reloaded = FontProject::load(&request.project_dir)?;
+            self.current = Some(reloaded);
+            self.projects = scan_projects(&self.root);
+        }
+        if request.rel_path == "regional_mapping.json" {
+            self.regional = RegionalMapping::load(&self.root.join("regional_mapping.json"))
+                .unwrap_or_else(|err| {
+                    eprintln!("regional_mapping.json: {err}");
+                    RegionalMapping::default()
+                });
+        }
+        self.script_page_marks.clear();
+        self.status = format!(
+            "已恢复 {} 到 {} 版本（工作区）",
+            request.rel_path, request.short
+        );
+        Ok(())
     }
 
     fn page_coverage(&self, project: &FontProject, page: &Page) -> usize {
@@ -770,7 +1074,10 @@ impl TumbledApp {
         let mut select_page: Option<usize> = None;
         let mut ref_message: Option<String> = None;
         let mut new_region: Option<String> = None;
-        let modal_open = self.replacement_dialog.is_some() || self.batch_confirm.is_some();
+        let modal_open = self.replacement_dialog.is_some()
+            || self.batch_confirm.is_some()
+            || self.git_dialog.is_some()
+            || self.git_restore_confirm.is_some();
         let region_key = if modal_open {
             None
         } else {
@@ -809,6 +1116,7 @@ impl TumbledApp {
         let previous_replacement = selected_replacement;
         let mut open_replacements = false;
         let mut request_batch = false;
+        let mut open_git = false;
 
         if let Some(project) = &mut self.current {
             egui::Panel::top("project_header").show(ui, |ui| {
@@ -911,6 +1219,14 @@ impl TumbledApp {
                             .small()
                             .color(MUTED),
                     );
+                    ui.separator();
+                    if ui
+                        .button("Git 历史…")
+                        .on_hover_text("查看工作区状态、提交历史，并恢复历史版本")
+                        .clicked()
+                    {
+                        open_git = true;
+                    }
                 });
                 ui.add_space(4.0);
             });
@@ -933,6 +1249,9 @@ impl TumbledApp {
         }
         if request_batch {
             self.open_batch_confirm(&project_name);
+        }
+        if open_git {
+            self.open_project_git_dialog();
         }
 
         if let Some(project) = &self.current {
@@ -1233,12 +1552,16 @@ impl TumbledApp {
         let initial_replacement = selected_replacement;
         let mut active_replacement = replacement_pairs.get(selected_replacement).cloned();
         let mut open_pair_editor = false;
+        let mut open_git = false;
         let mut bookmark_toggle = false;
         let bookmarked = self
             .bookmarks
             .get(&project_name)
             .is_some_and(|set| set.contains(&editor.codepoint));
-        let modal_open = self.replacement_dialog.is_some() || self.batch_confirm.is_some();
+        let modal_open = self.replacement_dialog.is_some()
+            || self.batch_confirm.is_some()
+            || self.git_dialog.is_some()
+            || self.git_restore_confirm.is_some();
         let Some(project) = self.current.as_mut() else {
             self.editor = Some(editor);
             return;
@@ -1310,6 +1633,13 @@ impl TumbledApp {
                         .clicked()
                     {
                         save = true;
+                    }
+                    if ui
+                        .button("Git 历史…")
+                        .on_hover_text("查看当前字形的提交历史，并恢复历史版本")
+                        .clicked()
+                    {
+                        open_git = true;
                     }
                 });
             });
@@ -1896,6 +2226,9 @@ impl TumbledApp {
             let _ = self.save_ui_prefs();
         }
         self.editor = Some(editor);
+        if open_git {
+            self.open_editor_git_dialog();
+        }
     }
 
     fn draw_replacement_modal(&mut self, ctx: &egui::Context) {
@@ -2232,6 +2565,498 @@ impl TumbledApp {
             self.batch_confirm = Some(confirm);
         }
     }
+
+    fn draw_git_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.git_dialog.take() else {
+            return;
+        };
+        let project = self
+            .current
+            .as_ref()
+            .filter(|project| project.name == dialog.project);
+        let project_dir = self
+            .current
+            .as_ref()
+            .map(|project| project.dir.clone())
+            .unwrap_or_default();
+        let editor_target = self
+            .editor
+            .as_ref()
+            .map(|editor| (editor.codepoint, editor.suffix.clone()));
+        let editor_open = self.editor.is_some();
+        let editor_dirty = self.editor.as_ref().is_some_and(|editor| editor.dirty);
+        let mut close = false;
+        let mut restore_editor: Option<GitRestoreRequest> = None;
+        let mut restore_disk: Option<GitRestoreConfirm> = None;
+
+        let modal = egui::Modal::new(egui::Id::unique("git_dialog")).show(ctx, |ui| {
+            ui.set_width(1180.0);
+            ui.horizontal(|ui| {
+                ui.heading("Git 版本");
+                ui.label(RichText::new(format!("字体：{}", dialog.project)).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("完成").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            let commit_text = if dialog.head.short.is_empty() {
+                dialog.head.branch.clone()
+            } else {
+                format!("{} · HEAD {}", dialog.head.branch, dialog.head.short)
+            };
+            ui.horizontal(|ui| {
+                let head_label = ui.label(RichText::new(commit_text).monospace().color(ACCENT));
+                if !dialog.head.subject.is_empty() {
+                    head_label.on_hover_text(&dialog.head.subject);
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("工作区 {} 个更改", dialog.status.len()))
+                        .small()
+                        .color(if dialog.status.is_empty() {
+                            GREEN
+                        } else {
+                            ORANGE
+                        }),
+                );
+                if let Some(scope) = &dialog.scope {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "单字形：U+{:04X}{}",
+                            scope.codepoint,
+                            scope
+                                .suffix
+                                .as_deref()
+                                .map(|suffix| format!(" · {suffix}"))
+                                .unwrap_or_default()
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                }
+            });
+            ui.separator();
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(360.0);
+                    ui.horizontal(|ui| {
+                        ui.heading("工作区");
+                        if dialog.status.is_empty() {
+                            ui.label(RichText::new("干净").small().color(GREEN));
+                        } else {
+                            ui.label(
+                                RichText::new(format!("{} 个未提交更改", dialog.status.len()))
+                                    .small()
+                                    .color(ORANGE),
+                            );
+                        }
+                    });
+                    if dialog.status.is_empty() {
+                        ui.label(RichText::new("没有未提交的文件修改。").small().color(MUTED));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("git_status_scroll")
+                            .max_height(100.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for entry in dialog.status.iter().take(200) {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:>2}", entry.status.trim()))
+                                                .monospace()
+                                                .strong()
+                                                .color(git_status_color(&entry.status)),
+                                        );
+                                        ui.label(
+                                            RichText::new(shorten_text(&entry.path, 46))
+                                                .monospace()
+                                                .small(),
+                                        )
+                                        .on_hover_text(&entry.path);
+                                    });
+                                }
+                            });
+                    }
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.heading("历史提交");
+                    if dialog.commits.is_empty() {
+                        ui.label(
+                            RichText::new("这个文件或仓库还没有提交历史。")
+                                .small()
+                                .color(MUTED),
+                        );
+                    }
+                    let previous_commit = dialog.selected_commit;
+                    egui::ScrollArea::vertical()
+                        .id_salt("git_commit_scroll")
+                        .max_height(420.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (index, commit) in dialog.commits.iter().enumerate() {
+                                let label = format!(
+                                    "{}  {}  {}\n{}",
+                                    commit.short,
+                                    commit.date,
+                                    shorten_text(&commit.subject, 30),
+                                    commit.author
+                                );
+                                let response = ui
+                                    .add_sized(
+                                        [ui.available_width(), 44.0],
+                                        egui::Button::selectable(
+                                            dialog.selected_commit == index,
+                                            RichText::new(label).monospace().size(11.5),
+                                        ),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{}\n{}  ·  {}",
+                                        commit.subject, commit.author, commit.date
+                                    ));
+                                if response.clicked() {
+                                    dialog.selected_commit = index;
+                                }
+                            }
+                        });
+                    if dialog.selected_commit != previous_commit
+                        && let Err(err) = dialog.reload_commit()
+                    {
+                        dialog.load_error = Some(err);
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(780.0);
+                    if let Some(commit) = dialog.selected_commit() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&commit.short)
+                                    .monospace()
+                                    .strong()
+                                    .color(ACCENT),
+                            );
+                            ui.label(RichText::new(&commit.date).small().color(MUTED));
+                            ui.label(RichText::new(&commit.author).small().color(MUTED));
+                        });
+                        ui.label(RichText::new(&commit.subject).strong());
+                    } else {
+                        ui.label(RichText::new("尚无提交").strong().color(MUTED));
+                    }
+                    ui.separator();
+                    if dialog.scope.is_none() {
+                        ui.horizontal(|ui| {
+                            ui.heading("提交中的文件");
+                            ui.label(
+                                RichText::new(format!("{} 个", dialog.changes.len()))
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        });
+                        if dialog.changes.is_empty() {
+                            ui.label(
+                                RichText::new("此提交没有文件变更（可能是合并提交）。")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        } else {
+                            let previous_file = dialog.selected_change;
+                            egui::ScrollArea::vertical()
+                                .id_salt("git_changed_files")
+                                .max_height(105.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for (index, change) in dialog.changes.iter().enumerate() {
+                                        let label = format!(
+                                            "{}  {}",
+                                            change.status.chars().next().unwrap_or(' '),
+                                            short_text_path(&change.path, 70)
+                                        );
+                                        let response = ui
+                                            .add_sized(
+                                                [ui.available_width(), 24.0],
+                                                egui::Button::selectable(
+                                                    dialog.selected_change == index,
+                                                    RichText::new(label).monospace().small(),
+                                                ),
+                                            )
+                                            .on_hover_text(match &change.original_path {
+                                                Some(original) => {
+                                                    format!("{} → {}", original, change.path)
+                                                }
+                                                None => change.path.clone(),
+                                            });
+                                        if response.clicked() {
+                                            dialog.selected_change = index;
+                                        }
+                                    }
+                                });
+                            if dialog.selected_change != previous_file
+                                && let Err(err) = dialog.load_preview()
+                            {
+                                dialog.load_error = Some(err);
+                            }
+                        }
+                        ui.separator();
+                    }
+
+                    if let Some(error) = &dialog.load_error {
+                        ui.label(RichText::new(error).small().color(RED));
+                    }
+                    let Some(path) = dialog.selected_path().map(str::to_owned) else {
+                        ui.label(RichText::new("选择一条提交和文件以查看版本。").color(MUTED));
+                        return;
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&path).monospace().small().color(MUTED));
+                    });
+                    if editor_open && editor_dirty {
+                        ui.label(
+                            RichText::new(
+                                "编辑器有未保存修改；左侧“当前工作区”显示磁盘文件，不是编辑器缓冲区。",
+                            )
+                            .small()
+                            .color(ORANGE),
+                        );
+                    }
+                    let glyph_info = git::parse_glyph_path(&path);
+                    if let Some(info) = glyph_info.as_ref() {
+                        let current_glyph = parse_glyph_bytes(dialog.current_bytes.as_deref());
+                        let version_glyph = parse_glyph_bytes(dialog.version_bytes.as_deref());
+                        let scale = (190.0
+                            / (project.map(|p| p.height).unwrap_or(16) as f32 * 1.5))
+                            .floor()
+                            .clamp(2.0, 9.0);
+                        if let Some(project) = project {
+                            ui.columns(2, |columns| {
+                                draw_git_glyph_column(
+                                    &mut columns[0],
+                                    project,
+                                    "当前工作区",
+                                    "",
+                                    info.codepoint,
+                                    current_glyph.as_ref(),
+                                    350.0,
+                                    scale,
+                                );
+                                let version_label = dialog
+                                    .selected_commit()
+                                    .map(|commit| format!("版本 {}", commit.short))
+                                    .unwrap_or_else(|| "历史版本".to_owned());
+                                draw_git_glyph_column(
+                                    &mut columns[1],
+                                    project,
+                                    &version_label,
+                                    "",
+                                    info.codepoint,
+                                    version_glyph.as_ref(),
+                                    350.0,
+                                    scale,
+                                );
+                            });
+                        }
+                        if let (Some(current), Some(version)) =
+                            (current_glyph.as_ref(), version_glyph.as_ref())
+                        {
+                            let different = glyph_pixel_diff(current, version);
+                            ui.label(
+                                RichText::new(if different == 0 {
+                                    "当前工作区与所选版本像素一致".to_owned()
+                                } else {
+                                    format!("当前工作区与所选版本相差 {different} 个像素")
+                                })
+                                .small()
+                                .color(if different == 0 {
+                                    GREEN
+                                } else {
+                                    ORANGE
+                                }),
+                            );
+                        }
+                    } else {
+                        let current_text = bytes_text(dialog.current_bytes.as_deref());
+                        let version_text = bytes_text(dialog.version_bytes.as_deref());
+                        ui.columns(2, |columns| {
+                            draw_git_text_column(
+                                &mut columns[0],
+                                "当前工作区",
+                                current_text.as_deref(),
+                                "git_current_text",
+                            );
+                            let version_label = dialog
+                                .selected_commit()
+                                .map(|commit| format!("版本 {}", commit.short))
+                                .unwrap_or_else(|| "历史版本".to_owned());
+                            draw_git_text_column(
+                                &mut columns[1],
+                                &version_label,
+                                version_text.as_deref(),
+                                "git_version_text",
+                            );
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let compatible = glyph_info.as_ref().is_some_and(|info| {
+                            editor_target.as_ref().is_none_or(|(codepoint, suffix)| {
+                                *codepoint == info.codepoint && *suffix == info.suffix
+                            })
+                        });
+                        let can_restore =
+                            glyph_info.is_some() && dialog.version_bytes.is_some() && compatible;
+                        let restore_button = ui
+                            .add_enabled(
+                                can_restore,
+                                egui::Button::new(if editor_open {
+                                    "恢复到编辑器（可撤销）"
+                                } else {
+                                    "恢复到编辑器"
+                                }),
+                            )
+                            .on_hover_text(if !compatible {
+                                "当前编辑器打开的是另一个字形"
+                            } else if dialog.version_bytes.is_none() {
+                                "此版本没有文件内容"
+                            } else if editor_open {
+                                "覆盖当前编辑内容，可用 Ctrl+Z 撤销；保存或关闭时写入"
+                            } else {
+                                "用这个历史版本打开编辑器；保存或关闭时写入"
+                            });
+                        if restore_button.clicked()
+                            && let (Some(_), Some(bytes), Some(commit)) = (
+                                glyph_info.as_ref(),
+                                dialog.version_bytes.clone(),
+                                dialog.selected_commit(),
+                            )
+                        {
+                            restore_editor = Some(GitRestoreRequest {
+                                project: dialog.project.clone(),
+                                rel_path: path.clone(),
+                                short: commit.short.clone(),
+                                bytes,
+                            });
+                        }
+                        if dialog.scope.is_none()
+                            && !editor_open
+                            && dialog.version_bytes.is_some()
+                            && ui
+                                .button(RichText::new("恢复此文件到磁盘…").color(RED))
+                                .clicked()
+                            && let Some(commit) = dialog.selected_commit()
+                        {
+                            restore_disk = Some(GitRestoreConfirm {
+                                project: dialog.project.clone(),
+                                project_dir: project_dir.clone(),
+                                repo: dialog.repo.clone(),
+                                rel_path: path.clone(),
+                                commit: commit.hash.clone(),
+                                short: commit.short.clone(),
+                                error: None,
+                            });
+                        }
+                    });
+                    if editor_open {
+                        ui.label(
+                            RichText::new("恢复到编辑器会覆盖当前编辑内容，但会记录撤销历史。")
+                                .small()
+                                .color(MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("恢复到编辑器会用历史版本打开字形，保存或关闭时写入。")
+                                .small()
+                                .color(MUTED),
+                        );
+                        if dialog.scope.is_none() {
+                            ui.label(
+                                RichText::new("“恢复此文件到磁盘”会直接覆盖工作区文件，且不可撤销。")
+                                    .small()
+                                    .color(RED),
+                            );
+                        }
+                    }
+                });
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+        if let Some(request) = restore_editor {
+            match self.restore_git_to_editor(&request) {
+                Ok(()) => close = true,
+                Err(err) => self.status = format!("恢复历史版本失败：{err}"),
+            }
+        }
+        if let Some(request) = restore_disk {
+            self.git_restore_confirm = Some(request);
+        }
+        if close {
+            self.git_dialog = None;
+        } else {
+            self.git_dialog = Some(dialog);
+        }
+    }
+
+    fn draw_git_restore_confirm(&mut self, ctx: &egui::Context) {
+        let Some(mut confirm) = self.git_restore_confirm.take() else {
+            return;
+        };
+        let mut close = false;
+        let mut apply = false;
+        let modal = egui::Modal::new(egui::Id::unique("git_restore_confirm")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading("恢复文件到工作区");
+            ui.label(
+                RichText::new(format!(
+                    "将 {} 恢复到 {} 版本。",
+                    confirm.rel_path, confirm.short
+                ))
+                .monospace(),
+            );
+            ui.label(
+                RichText::new("这会覆盖工作区中的当前文件内容，且不能撤销。")
+                    .strong()
+                    .color(RED),
+            );
+            if let Some(error) = &confirm.error {
+                ui.label(RichText::new(error).small().color(RED));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("取消").clicked() {
+                    close = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("确认恢复").strong().color(Color32::WHITE))
+                            .fill(RED),
+                    )
+                    .clicked()
+                {
+                    apply = true;
+                }
+            });
+        });
+        if modal.should_close() {
+            close = true;
+        }
+        if apply {
+            match self.restore_git_to_disk(&confirm) {
+                Ok(()) => {
+                    close = true;
+                    self.git_dialog = None;
+                }
+                Err(err) => confirm.error = Some(err),
+            }
+        }
+        if close {
+            self.git_restore_confirm = None;
+        } else {
+            self.git_restore_confirm = Some(confirm);
+        }
+    }
 }
 
 impl eframe::App for TumbledApp {
@@ -2245,6 +3070,8 @@ impl eframe::App for TumbledApp {
         }
         self.draw_replacement_modal(ui.ctx());
         self.draw_batch_confirm(ui.ctx());
+        self.draw_git_modal(ui.ctx());
+        self.draw_git_restore_confirm(ui.ctx());
     }
 
     fn on_exit(&mut self) {
@@ -2441,6 +3268,162 @@ fn draw_char_cell(
         title.push_str(" · 书签");
     }
     response.on_hover_text(title)
+}
+
+fn shorten_text(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_owned()
+    } else {
+        let mut shortened: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        shortened.push('…');
+        shortened
+    }
+}
+
+fn short_text_path(path: &str, max_chars: usize) -> String {
+    if path.chars().count() <= max_chars {
+        return path.to_owned();
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    if parts.len() >= 2 {
+        let tail = format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if tail.chars().count() <= max_chars {
+            return tail;
+        }
+    }
+    shorten_text(path, max_chars)
+}
+
+fn git_status_color(status: &str) -> Color32 {
+    let status = status.trim();
+    if status.starts_with("??") {
+        GREEN
+    } else if status.starts_with('D') {
+        RED
+    } else if status.starts_with('A') || status.starts_with('R') {
+        ACCENT
+    } else {
+        ORANGE
+    }
+}
+
+fn parse_glyph_bytes(bytes: Option<&[u8]>) -> Option<Glyph> {
+    let text = std::str::from_utf8(bytes?).ok()?;
+    Glyph::from_text(text).ok()
+}
+
+fn bytes_text(bytes: Option<&[u8]>) -> Option<String> {
+    let bytes = bytes?;
+    if bytes.contains(&0) {
+        return Some("（二进制文件，无法预览）".to_owned());
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let mut shortened: String = text.chars().take(20000).collect();
+    if text.chars().count() > 20000 {
+        shortened.push_str("\n…（预览已截断）");
+    }
+    Some(shortened)
+}
+
+fn glyph_pixel_diff(a: &Glyph, b: &Glyph) -> usize {
+    let min_x = a.left.min(b.left).min(0);
+    let min_y = a.top.min(b.top).min(0);
+    let max_x = (a.left + a.width as i32)
+        .max(b.left + b.width as i32)
+        .max(min_x + 1);
+    let max_y = (a.top + a.height as i32)
+        .max(b.top + b.height as i32)
+        .max(min_y + 1);
+    let mut changed = 0;
+    for y in min_y..max_y {
+        for x in min_x..max_x {
+            if a.get_pixel(x, y) != b.get_pixel(x, y) {
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
+fn draw_git_glyph_column(
+    ui: &mut egui::Ui,
+    project: &FontProject,
+    title: &str,
+    subtitle: &str,
+    codepoint: u32,
+    glyph: Option<&Glyph>,
+    width: f32,
+    scale: f32,
+) {
+    egui::Frame::group(ui.style())
+        .fill(Color32::WHITE)
+        .show(ui, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).strong());
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    if !subtitle.is_empty() {
+                        ui.label(RichText::new(subtitle).small().color(MUTED));
+                    }
+                });
+            });
+            if let Some(glyph) = glyph {
+                draw_char_cell(
+                    ui,
+                    project,
+                    codepoint,
+                    Some(glyph),
+                    false,
+                    false,
+                    false,
+                    false,
+                    width - 16.0,
+                    scale,
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "advance {} · top {} · left {} · {}×{}",
+                        glyph.advance, glyph.top, glyph.left, glyph.width, glyph.height
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+            } else {
+                ui.allocate_ui(Vec2::new(width - 16.0, 180.0), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(RichText::new("（此版本没有文件内容）").color(MUTED));
+                    });
+                });
+            }
+        });
+}
+
+fn draw_git_text_column(ui: &mut egui::Ui, title: &str, text: Option<&str>, id: &str) {
+    egui::Frame::group(ui.style())
+        .fill(Color32::WHITE)
+        .show(ui, |ui| {
+            ui.set_width(360.0);
+            ui.label(RichText::new(title).strong());
+            if let Some(text) = text {
+                egui::ScrollArea::vertical()
+                    .id_salt(id)
+                    .max_height(310.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(text).monospace().size(10.0))
+                                .selectable(true),
+                        );
+                    });
+            } else {
+                ui.allocate_ui(Vec2::new(344.0, 180.0), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(RichText::new("（此版本没有文件内容）").color(MUTED));
+                    });
+                });
+            }
+        });
 }
 
 /// Snap a point to the physical pixel grid of the monitor. egui coordinates are

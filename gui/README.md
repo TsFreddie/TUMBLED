@@ -40,6 +40,11 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
   set are omitted entirely. The last opened glyph is highlighted with a blue
   border/dot when returning from the editor; the page keeps its existing scroll
   position.
+- **Go to character**: use the `跳转` field in the project header (or the
+  editor header) to jump to a character by typing the character itself,
+  `U+XXXX`, `0xXXXX`, or a decimal codepoint. `Ctrl+G` focuses the field;
+  Enter or `Go` opens that glyph. If the character belongs to another page,
+  the page list switches to that page so `← 返回页面` returns there.
 - **Bookmarks**: use the editor's `☆ 加入书签` button to bookmark the current
   glyph. Bookmarked cells show a gold star; the page header's `只看书签`
   checkbox filters the current page to bookmarks (use `总页` to see all

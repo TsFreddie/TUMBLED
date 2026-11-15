@@ -87,6 +87,7 @@ struct TumbledApp {
     glyph_clipboard: Option<Glyph>,
     editor_views: HashMap<String, EditorView>,
     last_glyph: Option<LastGlyph>,
+    goto_input: String,
     replacements: HashMap<String, Vec<ReplacementPair>>,
     active_replacements: HashMap<String, usize>,
     bookmarks: HashMap<String, BTreeSet<u32>>,
@@ -646,6 +647,7 @@ impl TumbledApp {
             glyph_clipboard: None,
             editor_views: HashMap::new(),
             last_glyph: None,
+            goto_input: String::new(),
             replacements,
             active_replacements,
             bookmarks,
@@ -677,6 +679,7 @@ impl TumbledApp {
                 self.current_page = 0;
                 self.only_bookmarks = false;
                 self.editor = None;
+                self.goto_input.clear();
                 self.script_page_marks.clear();
             }
             Err(err) => self.status = format!("打开项目失败：{err}"),
@@ -712,6 +715,86 @@ impl TumbledApp {
             page: self.current_page,
             codepoint,
         });
+    }
+
+    fn page_index_for_codepoint(&self, codepoint: u32) -> Option<usize> {
+        if self
+            .pages
+            .get(self.current_page)
+            .is_some_and(|page| page.codepoints.contains(&codepoint))
+        {
+            return Some(self.current_page);
+        }
+        self.pages
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, page)| page.codepoints.contains(&codepoint))
+            .map(|(index, _)| index)
+            .or_else(|| {
+                self.pages
+                    .iter()
+                    .position(|page| page.codepoints.contains(&codepoint))
+            })
+    }
+
+    /// Switch the editor to another glyph. Unsaved edits are saved first, using
+    /// the same rule as leaving the editor; on failure the old editor is kept.
+    fn goto_glyph(&mut self, codepoint: u32) -> Result<(), String> {
+        if let Some(mut editor) = self.editor.take() {
+            let Some(project) = &mut self.current else {
+                self.editor = Some(editor);
+                return Err("没有打开字体项目".to_owned());
+            };
+            if let Err(err) = editor.save_all_dirty(project) {
+                self.editor = Some(editor);
+                return Err(err);
+            }
+            self.editor_views.insert(
+                project.name.clone(),
+                EditorView {
+                    zoom: editor.zoom,
+                    pan: editor.pan,
+                },
+            );
+        }
+        if let Some(index) = self.page_index_for_codepoint(codepoint) {
+            self.current_page = index;
+        }
+        self.open_glyph(codepoint);
+        Ok(())
+    }
+
+    /// Resolve the goto field and open the requested glyph.
+    fn submit_goto(&mut self) -> Result<(), String> {
+        let query = self.goto_input.trim().to_owned();
+        let Some(codepoint) = parse_codepoint_query(&query) else {
+            return Err("无法识别跳转目标：请输入字符、U+XXXX 或十进制码位".to_owned());
+        };
+        let in_pages = self
+            .pages
+            .iter()
+            .any(|page| page.codepoints.contains(&codepoint));
+        let has_glyph = self.current.as_ref().is_some_and(|project| {
+            project.glyph(codepoint).is_some()
+                || project
+                    .regional_glyphs
+                    .keys()
+                    .any(|(cp, _)| *cp == codepoint)
+        });
+        if !in_pages && !has_glyph {
+            return Err(format!(
+                "U+{codepoint:04X} {} 不在当前 page set 中",
+                char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
+            ));
+        }
+        self.goto_glyph(codepoint)?;
+        self.goto_input.clear();
+        self.status = format!(
+            "跳转到 U+{codepoint:04X} {}",
+            char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
+        );
+        Ok(())
     }
 
     fn save_ui_prefs(&self) -> Result<(), String> {
@@ -1162,7 +1245,7 @@ impl TumbledApp {
             || self.brush_dialog.is_some()
             || self.git_dialog.is_some()
             || self.git_restore_confirm.is_some();
-        let region_key = if modal_open {
+        let region_key = if modal_open || ui.ctx().egui_wants_keyboard_input() {
             None
         } else {
             ui.input(|i| {
@@ -1201,6 +1284,10 @@ impl TumbledApp {
         let mut open_replacements = false;
         let mut request_batch = false;
         let mut open_git = false;
+        let mut goto_input = self.goto_input.clone();
+        let mut goto_submit = false;
+        let goto_shortcut = !modal_open
+            && ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::G));
 
         if let Some(project) = &mut self.current {
             egui::Panel::top("project_header").show(ui, |ui| {
@@ -1242,6 +1329,30 @@ impl TumbledApp {
                             new_region = Some(region.to_owned());
                         }
                     }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("跳转");
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut goto_input)
+                            .hint_text("字符 / U+4E00 / 20013")
+                            .desired_width(160.0),
+                    );
+                    if goto_shortcut {
+                        response.request_focus();
+                    }
+                    if response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        goto_submit = true;
+                    }
+                    if ui.button("Go").clicked() {
+                        goto_submit = true;
+                    }
+                    ui.label(
+                        RichText::new("Ctrl+G · 输入字符或码位")
+                            .small()
+                            .color(MUTED),
+                    );
                 });
                 ui.horizontal(|ui| {
                     ui.label("标记脚本");
@@ -1386,6 +1497,10 @@ impl TumbledApp {
                 });
         }
 
+        egui::Panel::bottom("project_status").show(ui, |ui| {
+            ui.label(RichText::new(&self.status).small().color(MUTED));
+        });
+
         egui::CentralPanel::default().show(ui, |ui| {
             self.draw_page(ui);
         });
@@ -1396,10 +1511,13 @@ impl TumbledApp {
         if let Some(index) = select_page {
             self.current_page = index;
         }
+        self.goto_input = goto_input;
         if go_home {
             self.current = None;
             self.current_page = 0;
             self.editor = None;
+        } else if goto_submit && let Err(err) = self.submit_goto() {
+            self.status = err;
         }
     }
 
@@ -1653,6 +1771,10 @@ impl TumbledApp {
             || self.brush_dialog.is_some()
             || self.git_dialog.is_some()
             || self.git_restore_confirm.is_some();
+        let mut goto_input = self.goto_input.clone();
+        let mut goto_submit = false;
+        let goto_shortcut = !modal_open
+            && ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::G));
         let Some(project) = self.current.as_mut() else {
             self.editor = Some(editor);
             return;
@@ -1664,7 +1786,7 @@ impl TumbledApp {
         let mut phantom_changed = false;
         let mut prefs_dirty = false;
         let mut switch_region: Option<String> = None;
-        let region_key = if modal_open {
+        let region_key = if modal_open || ui.ctx().egui_wants_keyboard_input() {
             None
         } else {
             ui.input(|i| {
@@ -1733,6 +1855,28 @@ impl TumbledApp {
                         open_git = true;
                     }
                 });
+            });
+            ui.horizontal(|ui| {
+                ui.label("跳转");
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut goto_input)
+                        .hint_text("字符 / U+4E00 / 20013")
+                        .desired_width(160.0),
+                );
+                if goto_shortcut {
+                    response.request_focus();
+                }
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    goto_submit = true;
+                }
+                if ui.button("Go").clicked() {
+                    goto_submit = true;
+                }
+                ui.label(
+                    RichText::new("Ctrl+G · 输入字符或码位")
+                        .small()
+                        .color(MUTED),
+                );
             });
             ui.label(
                 RichText::new(format!(
@@ -2158,7 +2302,7 @@ impl TumbledApp {
             self.status = message;
         }
 
-        if !modal_open {
+        if !modal_open && !ui.ctx().egui_wants_keyboard_input() {
             let command = ui.input(|i| i.modifiers.command);
             let shift = ui.input(|i| i.modifiers.shift);
             let mut copy_event = false;
@@ -2392,6 +2536,10 @@ impl TumbledApp {
             let _ = self.save_ui_prefs();
         }
         self.editor = Some(editor);
+        self.goto_input = goto_input;
+        if goto_submit && let Err(err) = self.submit_goto() {
+            self.status = err;
+        }
         if open_brush_editor {
             self.open_brush_dialog();
         }
@@ -3471,6 +3619,41 @@ fn glyph_save_file(editor: &GlyphEditor) -> String {
             .map(|suffix| format!("-{suffix}"))
             .unwrap_or_default()
     )
+}
+
+/// Parse the goto field. Accepts a single literal character, `U+XXXX`, `0xXXXX`,
+/// or a decimal codepoint (the glyph filename format). Bare hexadecimal is
+/// accepted when it contains A-F, so `4E00` works as well as `U+4E00`.
+fn parse_codepoint_query(input: &str) -> Option<u32> {
+    let text = input.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() == 1 {
+        return Some(chars[0] as u32);
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(hex) = lower
+        .strip_prefix("u+")
+        .or_else(|| lower.strip_prefix("0x"))
+    {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .filter(|codepoint| char::from_u32(*codepoint).is_some());
+    }
+    if text.chars().all(|ch| ch.is_ascii_digit())
+        && let Ok(codepoint) = text.parse::<u32>()
+        && char::from_u32(codepoint).is_some()
+    {
+        return Some(codepoint);
+    }
+    if text.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return u32::from_str_radix(text, 16)
+            .ok()
+            .filter(|codepoint| char::from_u32(*codepoint).is_some());
+    }
+    None
 }
 
 fn coverage_color(covered: usize, total: usize) -> Color32 {
@@ -4798,5 +4981,24 @@ mod replacement_batch_tests {
         assert!(editor.redo());
         assert!(editor.glyph.get_pixel(1, 1));
         assert!(editor.dirty);
+    }
+}
+
+#[cfg(test)]
+mod goto_tests {
+    use super::*;
+
+    #[test]
+    fn parses_goto_queries() {
+        assert_eq!(parse_codepoint_query("身"), Some(0x8EAB));
+        assert_eq!(parse_codepoint_query("U+8EAB"), Some(0x8EAB));
+        assert_eq!(parse_codepoint_query("u+4e00"), Some(0x4E00));
+        assert_eq!(parse_codepoint_query("0x4E2D"), Some(0x4E2D));
+        assert_eq!(parse_codepoint_query("20013"), Some(0x4E2D));
+        assert_eq!(parse_codepoint_query("4E00"), Some(0x4E00));
+        assert_eq!(parse_codepoint_query("  8EAB  "), Some(0x8EAB));
+        assert_eq!(parse_codepoint_query(""), None);
+        assert_eq!(parse_codepoint_query("not-a-codepoint"), None);
+        assert_eq!(parse_codepoint_query("U+110000"), None);
     }
 }

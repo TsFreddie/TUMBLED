@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta
+      name="description"
+      content="Assemble a TUMBLED language pack from the latest TUMBLED fonts and the latest PebbleOS translation."
+    />
+    <title>TUMBLED language pack assembler</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#assembler">Skip to the assembler</a>
+
+    <header class="site-header">
+      <a class="brand" href="https://github.com/TsFreddie/TUMBLED" aria-label="TUMBLED repository">
+        <span class="brand-block" aria-hidden="true"></span>
+        <span>TUMBLED</span>
+      </a>
+      <nav aria-label="Site">
+        <a href="#about">How it works</a>
+        <a href="https://github.com/TsFreddie/TUMBLED">Repository</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="intro" aria-labelledby="page-title">
+        <p class="kicker">PebbleOS language pack assembler</p>
+        <h1 id="page-title">Put TUMBLED into<br />your language pack.</h1>
+        <p class="lede">
+          Take the latest TUMBLED font pack and the latest PebbleOS translation, drop the
+          translation's fonts, and download one ready .pbl. No new TUMBLED release needed.
+        </p>
+      </section>
+
+      <section id="assembler" class="assembler" aria-describedby="assembler-desc">
+        <p id="assembler-desc" class="sr-only">
+          Choose a PebbleOS translation and a TUMBLED font pack, then assemble a combined
+          language pack.
+        </p>
+
+        <div class="panel">
+          <div class="field">
+            <label for="locale">Translation</label>
+            <select id="locale" disabled>
+              <option>Loading translations...</option>
+            </select>
+            <p class="helper" id="locale-helper">Loading the latest pebbleos-translations release.</p>
+          </div>
+
+          <div class="field">
+            <label for="region">TUMBLED region</label>
+            <select id="region" disabled>
+              <option value="SC">SC - Simplified Chinese</option>
+              <option value="TC">TC - Traditional Chinese</option>
+              <option value="HC">HC - Hong Kong</option>
+              <option value="J">J - Japanese</option>
+              <option value="K">K - Korean</option>
+            </select>
+            <p class="helper" id="region-helper">
+              The region controls the glyph shapes. Simplified and Traditional Chinese use
+              different drawings.
+            </p>
+          </div>
+
+          <fieldset class="field pack-field">
+            <legend>Font pack</legend>
+            <div class="pack-grid" id="pack-grid">
+              <label class="pack-option">
+                <input type="radio" name="pack" value="P2D" checked />
+                <span><strong>P2D</strong><small>Pebble 2 Duo, full</small></span>
+              </label>
+              <label class="pack-option">
+                <input type="radio" name="pack" value="P2D_LITE" />
+                <span><strong>P2D LITE</strong><small>Pebble 2 Duo, reduced</small></span>
+              </label>
+              <label class="pack-option">
+                <input type="radio" name="pack" value="PT2" />
+                <span><strong>PT2</strong><small>Pebble Time 2, full</small></span>
+              </label>
+              <label class="pack-option">
+                <input type="radio" name="pack" value="PT2_LITE" />
+                <span><strong>PT2 LITE</strong><small>Pebble Time 2, reduced</small></span>
+              </label>
+            </div>
+            <p class="helper">LITE leaves out the fonts notifications never use.</p>
+          </fieldset>
+
+          <div class="actions">
+            <button id="assemble" class="button-primary" type="button" disabled>
+              Assemble &amp; download .pbl
+            </button>
+          </div>
+
+          <p id="status" class="status" role="status" aria-live="polite"></p>
+          <div id="error" class="notice notice-error" role="alert" hidden></div>
+
+          <div id="fallback" class="notice" hidden>
+            <p id="fallback-text"></p>
+            <p class="fallback-links">
+              <a id="fallback-zip-link" href="#">Download the TUMBLED zip</a>
+              <span aria-hidden="true"> / </span>
+              <a id="fallback-translation-link" href="#">Download the translation file</a>
+            </p>
+            <p class="helper">
+              Save both files, then add them in
+              <a href="#manual-files">use files from your downloads folder</a>.
+            </p>
+          </div>
+        </div>
+
+        <aside class="source-card" aria-label="Latest releases">
+          <h2>Latest releases</h2>
+          <dl>
+            <div>
+              <dt>TUMBLED</dt>
+              <dd id="tumbled-release">Loading...</dd>
+            </div>
+            <div>
+              <dt>Translations</dt>
+              <dd id="translations-release">Loading...</dd>
+            </div>
+          </dl>
+          <p class="helper">
+            Fetched from GitHub on page load. The assembler always uses the current latest
+            releases.
+          </p>
+        </aside>
+      </section>
+
+      <section id="result" class="result" aria-live="polite" hidden>
+        <div class="result-stamp" aria-hidden="true">OK</div>
+        <div>
+          <p class="result-kicker">Assembled language pack</p>
+          <h2 id="result-name"></h2>
+          <p id="result-meta" class="result-meta"></p>
+          <a id="result-download" class="button-secondary" download>Download the assembled .pbl</a>
+        </div>
+      </section>
+
+      <details id="manual-files" class="manual">
+        <summary>Use files from your downloads folder</summary>
+        <p>
+          Browsers cannot always read a file straight from GitHub's release download host.
+          Save the two files yourself and choose them here instead.
+        </p>
+        <div class="manual-grid">
+          <div class="field">
+            <label for="file-translation">Translation .pbl</label>
+            <input id="file-translation" type="file" accept=".pbl" />
+            <p class="helper">From the coredevices/pebbleos-translations release.</p>
+          </div>
+          <div class="field">
+            <label for="file-zip">TUMBLED zip</label>
+            <input id="file-zip" type="file" accept=".zip" />
+            <p class="helper">A TUMBLED_&lt;region&gt;.zip release bundle.</p>
+          </div>
+        </div>
+        <button id="assemble-files" class="button-secondary" type="button" disabled>
+          Assemble these files
+        </button>
+        <p id="file-status" class="status" role="status" aria-live="polite"></p>
+      </details>
+
+      <section id="about" class="about" aria-labelledby="about-title">
+        <h2 id="about-title">How it works</h2>
+        <ol class="steps">
+          <li>
+            <h3>The latest TUMBLED release</h3>
+            <p>
+              The page reads the <code>TUMBLED_&lt;region&gt;.zip</code> bundle for the
+              region and the P2D or PT2 pack you pick. It contains the 29 TUMBLED font
+              slots.
+            </p>
+          </li>
+          <li>
+            <h3>The latest translation release</h3>
+            <p>
+              The page reads the <code>&lt;locale&gt;.pbl</code> from
+              coredevices/pebbleos-translations and keeps its <code>STRINGS</code>
+              catalog only. Every font slot in that pack is discarded.
+            </p>
+          </li>
+          <li>
+            <h3>The assembled blob</h3>
+            <p>
+              STRINGS comes from the translation, all 29 font slots come from TUMBLED.
+              The catalog <code>Name:</code> header becomes
+              <code>&lt;language name&gt; (TUMBLED)</code>, for example
+              <code>简体中文 (TUMBLED)</code>. The result downloads as one .pbl.
+            </p>
+          </li>
+        </ol>
+        <p class="about-note">
+          This is how a translation update gets a TUMBLED language pack without a new
+          TUMBLED release. Source is in the
+          <a href="https://github.com/TsFreddie/TUMBLED/tree/gh-pages">gh-pages branch</a>.
+        </p>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <p>TUMBLED bitmap fonts. <a href="https://github.com/TsFreddie/TUMBLED">github.com/TsFreddie/TUMBLED</a></p>
+    </footer>
+  </body>
+</html>

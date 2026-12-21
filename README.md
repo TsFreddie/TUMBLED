@@ -10,6 +10,12 @@ This font is designed for PebbleOS, containing 8192 Chinese characters, as well 
 
 [Coverage Report 收字覆盖报告](https://github.com/TsFreddie/PebbleFontTool#document-coverage)
 
+### Language pack assembler 语言包组装
+
+[Open the TUMBLED language pack assembler 打开 TUMBLED 语言包组装工具](https://tsfreddie.github.io/TUMBLED/) to combine the latest TUMBLED fonts with the latest translation from [coredevices/pebbleos-translations](https://github.com/coredevices/pebbleos-translations): it drops the translation's own fonts, fills all 29 font slots from TUMBLED, and sets the language name to `<language name> (TUMBLED)` (for example `简体中文 (TUMBLED)`). Translation updates need no new TUMBLED release.
+
+[打开 TUMBLED 语言包组装工具](https://tsfreddie.github.io/TUMBLED/)可以把最新的 TUMBLED 字体与 [coredevices/pebbleos-translations](https://github.com/coredevices/pebbleos-translations) 的最新翻译合并成语言包：去掉翻译包自带的字体，全部 29 个字体槽使用 TUMBLED 字体，并把语言名称改成 `<语言名> (TUMBLED)`（例如 `简体中文 (TUMBLED)`）。翻译更新不再需要发布新的 TUMBLED 版本。
+
 ### Packs 字体包
 
 Packs are named `TUMBLED_<region>_<watch>[_LITE].pbl`. Each release ships the

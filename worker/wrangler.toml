@@ -1,0 +1,6 @@
+name = "tumbled-release-proxy"
+main = "worker.js"
+compatibility_date = "2026-12-21"
+
+# Deploy with: npx wrangler deploy
+# Workers Free plan: 100,000 requests/day. No account payment details needed.

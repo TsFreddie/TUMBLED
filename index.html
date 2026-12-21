@@ -107,7 +107,8 @@
             </p>
             <p class="helper">
               Save both files, then add them in
-              <a href="#manual-files">use files from your downloads folder</a>.
+              <a href="#manual-files">use files from your downloads folder</a>. Or set up the
+              <a href="#cors-relay">CORS relay</a> to read the files in one click.
             </p>
           </div>
         </div>
@@ -163,6 +164,34 @@
           Assemble these files
         </button>
         <p id="file-status" class="status" role="status" aria-live="polite"></p>
+      </details>
+
+      <details id="cors-relay" class="manual">
+        <summary>CORS relay (Cloudflare Worker)</summary>
+        <p>
+          GitHub's release download host sends no CORS headers, so browsers block reading a
+          release asset directly. Deploy the small worker in the
+          <a href="https://github.com/TsFreddie/TUMBLED/tree/gh-pages/worker">worker folder</a>
+          on Cloudflare's free plan and paste its URL here to make the one-click path work.
+        </p>
+        <div class="field">
+          <label for="cors-relay-url">Worker URL</label>
+          <input
+            id="cors-relay-url"
+            type="url"
+            placeholder="https://tumbled-release-proxy.you.workers.dev"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <p class="helper">
+            Kept in this browser only. The worker is a GET relay for GitHub release URLs.
+          </p>
+        </div>
+        <div class="actions">
+          <button id="save-relay" class="button-secondary" type="button">Save relay URL</button>
+          <button id="clear-relay" class="button-secondary" type="button">Clear</button>
+        </div>
+        <p id="cors-relay-status" class="status" role="status" aria-live="polite"></p>
       </details>
 
       <section id="about" class="about" aria-labelledby="about-title">

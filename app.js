@@ -26,6 +26,39 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
+const CORS_RELAY_STORAGE_KEY = "tumbled.corsRelayUrl";
+
+function normalizeRelayUrl(value) {
+  const trimmed = (value || "").trim();
+  if (!trimmed) return "";
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return "";
+    return url.toString();
+  } catch {
+    return "";
+  }
+}
+
+function getCorsRelayUrl() {
+  const fromQuery = new URLSearchParams(location.search).get("relay");
+  if (fromQuery) {
+    const normalized = normalizeRelayUrl(fromQuery);
+    if (normalized) return normalized;
+  }
+  try {
+    return normalizeRelayUrl(localStorage.getItem(CORS_RELAY_STORAGE_KEY) || "");
+  } catch {
+    return "";
+  }
+}
+
+function relayRequestUrl(relay, targetUrl) {
+  const url = new URL(relay);
+  url.searchParams.set("url", targetUrl);
+  return url.toString();
+}
+
 function formatBytes(bytes) {
   if (bytes < 1024) return bytes + " B";
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
@@ -211,6 +244,23 @@ async function getAssetBytes(asset) {
   try {
     response = await fetch(asset.url);
   } catch (error) {
+    const relay = getCorsRelayUrl();
+    if (relay) {
+      let relayResponse;
+      try {
+        relayResponse = await fetch(relayRequestUrl(relay, asset.url));
+      } catch (relayError) {
+        throw new Error("The CORS relay could not be reached: " + relayError.message);
+      }
+      if (!relayResponse.ok) {
+        throw new Error(
+          "The CORS relay returned HTTP " + relayResponse.status + " for " + asset.name,
+        );
+      }
+      const relayed = new Uint8Array(await relayResponse.arrayBuffer());
+      state.bytesCache.set(asset.url, relayed);
+      return relayed;
+    }
     const blocked = new Error("Browser blocked the release download");
     blocked.name = "DownloadBlockedError";
     throw blocked;
@@ -330,7 +380,40 @@ async function handleAssembleFilesClick() {
   }
 }
 
+function setupCorsRelayUi() {
+  const input = $("cors-relay-url");
+  const status = $("cors-relay-status");
+  input.value = getCorsRelayUrl();
+
+  $("save-relay").addEventListener("click", () => {
+    const normalized = normalizeRelayUrl(input.value);
+    if (!normalized) {
+      status.textContent = "Enter a valid http(s) URL.";
+      return;
+    }
+    try {
+      localStorage.setItem(CORS_RELAY_STORAGE_KEY, normalized);
+    } catch {
+      status.textContent = "Could not save the URL in this browser.";
+      return;
+    }
+    input.value = normalized;
+    status.textContent = "Saved. The next download will use this relay.";
+  });
+
+  $("clear-relay").addEventListener("click", () => {
+    try {
+      localStorage.removeItem(CORS_RELAY_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    input.value = "";
+    status.textContent = "Relay URL cleared.";
+  });
+}
+
 async function init() {
+  setupCorsRelayUi();
   $("locale").addEventListener("change", () => updateRegionSuggestion(false));
   $("assemble").addEventListener("click", handleAssembleClick);
   $("assemble-files").addEventListener("click", handleAssembleFilesClick);

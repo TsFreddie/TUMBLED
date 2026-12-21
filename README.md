@@ -33,6 +33,9 @@ This exists so a translation update does not need a new TUMBLED release.
 - lib/zip.js - small ZIP reader for the TUMBLED release bundle
 - lib/assemble.js - merge a translation's STRINGS with a TUMBLED font pack
 - lib/crc32.js - Pebble resource pack CRC-32
+- worker/worker.js - optional Cloudflare Worker CORS relay
+- worker/wrangler.toml - Worker deploy config
+- worker/README.md - Worker deploy notes
 
 ## Run locally
 
@@ -43,7 +46,9 @@ Then open http://localhost:8000/.
 Browser note: GitHub's release download host does not send CORS headers, so
 the direct in-page fetch of a release zip is blocked by browsers in normal
 use. The page catches that and shows direct download links plus a local file
-chooser; the assembly itself is entirely in the browser.
+chooser; the assembly itself is entirely in the browser. Optionally deploy the
+tiny Cloudflare Worker in worker/ (free plan) and paste its URL into the
+page's CORS relay box for a one-click path.
 
 ## Deploy
 

@@ -128,11 +128,13 @@ export class Writer {
 
 // FontMetaDataV3.hash_table_size is a uint8, so the bucket count is at most 255.
 // The hash table entry's bucket offset is a uint16, which caps the whole
-// offset-tables section at 65535 bytes. 255 buckets leave the last bucket
-// (whose start covers every earlier bucket) at 65538 bytes for the current
-// glyph set; 128 buckets keep every bucket start below the limit and no
-// bucket exceeds the 128-entry cache limit.
-const HASH_TABLE_SIZE = 128;
+// offset-tables section at 65535 bytes.
+//
+// 255 buckets overflow by 3 bytes on the current 10,980-glyph sets. Scanning
+// every bucket count for the best balance, 215 is the largest that fits: the
+// last bucket starts at 65496, with 51.1 entries per bucket on average and 64
+// in the fullest bucket (versus 85.8 average / 115 max at 128).
+const HASH_TABLE_SIZE = 215;
 
 const hasher = (codepoint: number) => {
   return codepoint % HASH_TABLE_SIZE;

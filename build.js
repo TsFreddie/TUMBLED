@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 
 // Written into every pack's translation header.
-const VERSION = "2.00-alpha1";
+const VERSION = "2.00-alpha2";
 
 // Font sizes in the TUMBLED family. Each one lives in fonts/TUMBLED_<size>.
 const SIZES = [14, 18, 24, 28, 36];

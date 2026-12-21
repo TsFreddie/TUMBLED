@@ -6,7 +6,8 @@
     "build": "bun run ./build.js",
     "pages": "bun run ./tool/scripts/combine.ts",
     "regional": "bun run ./tool/scripts/regional_mapping.ts",
-    "typecheck": "bun check"
+    "typecheck": "bun check",
+    "test": "bun test tool"
   },
   "devDependencies": {
     "@types/bun": "^1.4.4"

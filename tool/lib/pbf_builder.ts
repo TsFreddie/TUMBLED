@@ -127,27 +127,94 @@ export class Writer {
 }
 
 // FontMetaDataV3.hash_table_size is a uint8, so the bucket count is at most 255.
-// The hash table entry's bucket offset is a uint16, which caps the whole
-// offset-tables section at 65535 bytes.
-//
-// 255 buckets overflow by 3 bytes on the current 10,980-glyph sets. Scanning
-// every bucket count for the best balance, 215 is the largest that fits: the
-// last bucket starts at 65496, with 51.1 entries per bucket on average and 64
-// in the fullest bucket (versus 85.8 average / 115 max at 128).
-const HASH_TABLE_SIZE = 215;
-
-const hasher = (codepoint: number) => {
-  return codepoint % HASH_TABLE_SIZE;
-};
-
-// Glyph bitmaps are zero-padded to a 32-bit word boundary (fontgen does the
-// same), and the firmware only ever loads whole glyphs so the padding is safe.
-const align4 = (length: number) => (4 - (length % 4)) % 4;
+// A hash table entry stores its bucket's start offset in the offset tables as a
+// uint16; the bucket's entries may extend past 65535, but the start offset must
+// fit.
+const MAX_HASH_TABLE_SIZE = 255;
+const MAX_BUCKET_OFFSET = 0xffff;
 
 // The firmware loads a whole hash bucket into a 1 KiB cache. The largest
 // entry (4 byte codepoint + 4 byte offset = 8 bytes) means at most 128
 // entries per bucket.
 const MAX_OFFSET_TABLE_ENTRIES = 128;
+
+export interface HashTablePlan {
+  tableSize: number;
+  counts: number[];
+  maxBucketSize: number;
+  offsetTableBytes: number;
+  maxBucketOffset: number;
+  offsetOverflow: boolean;
+  capacityOverflow: boolean;
+}
+
+const betterHashTablePlan = (
+  candidate: HashTablePlan,
+  current: HashTablePlan,
+) => {
+  const rank = (plan: HashTablePlan) =>
+    plan.capacityOverflow ? 2 : plan.offsetOverflow ? 1 : 0;
+  const rankDelta = rank(candidate) - rank(current);
+  if (rankDelta !== 0) return rankDelta < 0;
+  if (candidate.maxBucketSize !== current.maxBucketSize) {
+    return candidate.maxBucketSize < current.maxBucketSize;
+  }
+  const squares = (plan: HashTablePlan) =>
+    plan.counts.reduce((sum, count) => sum + count * count, 0);
+  const squaresDelta = squares(candidate) - squares(current);
+  if (squaresDelta !== 0) return squaresDelta < 0;
+  return candidate.tableSize < current.tableSize;
+};
+
+/**
+ * Pick the hash bucket count that minimizes the number of entries the firmware
+ * loads for a lookup (the fullest bucket, then the sum of squared bucket sizes),
+ * while keeping every bucket within the 1 KiB cache and every bucket's offset
+ * start inside the 16-bit hash table field.
+ */
+export const planHashTable = (
+  codepoints: number[],
+  entryBytes: number,
+): HashTablePlan => {
+  if (!Number.isInteger(entryBytes) || entryBytes <= 0) {
+    throw new Error(`Invalid offset table entry size: ${entryBytes}`);
+  }
+  let best: HashTablePlan | undefined;
+  for (
+    let tableSize = 1;
+    tableSize <= MAX_HASH_TABLE_SIZE;
+    tableSize += 1
+  ) {
+    const counts = new Array<number>(tableSize).fill(0);
+    for (const codepoint of codepoints) {
+      const bucket = codepoint % tableSize;
+      counts[bucket] = (counts[bucket] ?? 0) + 1;
+    }
+    let maxBucketSize = 0;
+    let offsetTableBytes = 0;
+    let maxBucketOffset = 0;
+    for (const count of counts) {
+      if (count > maxBucketSize) maxBucketSize = count;
+      maxBucketOffset = offsetTableBytes;
+      offsetTableBytes += count * entryBytes;
+    }
+    const plan: HashTablePlan = {
+      tableSize,
+      counts,
+      maxBucketSize,
+      offsetTableBytes,
+      maxBucketOffset,
+      offsetOverflow: maxBucketOffset > MAX_BUCKET_OFFSET,
+      capacityOverflow: maxBucketSize > MAX_OFFSET_TABLE_ENTRIES,
+    };
+    if (!best || betterHashTablePlan(plan, best)) best = plan;
+  }
+  return best!;
+};
+
+// Glyph bitmaps are zero-padded to a 32-bit word boundary (fontgen does the
+// same), and the firmware only ever loads whole glyphs so the padding is safe.
+const align4 = (length: number) => (4 - (length % 4)) % 4;
 
 export class PBFBuilder {
   private glyphs: Record<number, Glyph> = {};
@@ -164,30 +231,6 @@ export class PBFBuilder {
   private buildTables(compressed: boolean) {
     let codePointByteWidth = 2;
     let offsetByteWidth = 2;
-    let glyphCount = 0;
-
-    const hashTable: {
-      hash: number;
-      offsetTableSize: number;
-      offset: number;
-    }[] = new Array(HASH_TABLE_SIZE);
-
-    // initialize hashTable
-    for (let i = 0; i < HASH_TABLE_SIZE; i++) {
-      hashTable[i] = {
-        hash: i,
-        offsetTableSize: 0,
-        offset: 0,
-      };
-    }
-
-    // initialize offsetTables
-    const offsetTables: { codepoint: number; offset: number }[][] = new Array(
-      HASH_TABLE_SIZE,
-    );
-    for (let i = 0; i < HASH_TABLE_SIZE; i++) {
-      offsetTables[i] = [];
-    }
 
     const glyphTable = new Writer();
     // The glyph table starts with a zeroed 32-bit word so that an offset of 0
@@ -213,15 +256,9 @@ export class PBFBuilder {
     });
 
     const ignoredGlyphs: typeof glyphs = [];
+    const entries: { codepoint: number; offset: number }[] = [];
 
     for (const g of glyphs) {
-      const hash = hasher(g.codepoint);
-      const offsetTable = offsetTables[hash]!;
-      if (offsetTable.length >= MAX_OFFSET_TABLE_ENTRIES) {
-        ignoredGlyphs.push(g);
-        continue;
-      }
-
       if (compressed) {
         const compressedGlyph = compress(g.glyph.data);
         if (compressedGlyph == null) {
@@ -229,15 +266,11 @@ export class PBFBuilder {
           continue;
         }
 
-        offsetTable.push({
-          codepoint: g.codepoint,
-          offset: glyphTable.length,
-        });
-        glyphCount++;
-
-        if (glyphTable.length > 65535) {
+        const offset = glyphTable.length;
+        if (offset > 0xffff) {
           offsetByteWidth = 4;
         }
+        entries.push({ codepoint: g.codepoint, offset });
 
         glyphTable.writeUint8(g.glyph.width);
         glyphTable.writeUint8(compressedGlyph.units);
@@ -247,15 +280,11 @@ export class PBFBuilder {
         glyphTable.concat(compressedGlyph.buffer);
         glyphTable.concat(Buffer.alloc(align4(compressedGlyph.buffer.length)));
       } else {
-        offsetTable.push({
-          codepoint: g.codepoint,
-          offset: glyphTable.length,
-        });
-        glyphCount++;
-
-        if (glyphTable.length > 65535) {
+        const offset = glyphTable.length;
+        if (offset > 0xffff) {
           offsetByteWidth = 4;
         }
+        entries.push({ codepoint: g.codepoint, offset });
 
         const dataBytes = Math.ceil((g.glyph.width * g.glyph.height) / 8);
 
@@ -282,12 +311,50 @@ export class PBFBuilder {
       }
     }
 
+    const plan = planHashTable(
+      entries.map((entry) => entry.codepoint),
+      codePointByteWidth + offsetByteWidth,
+    );
+    const hashTableSize = plan.tableSize;
+    const offsetTables: { codepoint: number; offset: number }[][] = Array.from(
+      { length: hashTableSize },
+      () => [],
+    );
+    let glyphCount = 0;
+    for (const entry of entries) {
+      const offsetTable = offsetTables[entry.codepoint % hashTableSize]!;
+      if (offsetTable.length >= MAX_OFFSET_TABLE_ENTRIES) {
+        ignoredGlyphs.push({
+          codepoint: entry.codepoint,
+          glyph: this.glyphs[entry.codepoint]!,
+        });
+        continue;
+      }
+      offsetTable.push(entry);
+      glyphCount += 1;
+    }
+    for (const offsetTable of offsetTables) {
+      offsetTable.sort((a, b) => a.codepoint - b.codepoint);
+    }
+
     // build offset table
+    const hashTable: {
+      hash: number;
+      offsetTableSize: number;
+      offset: number;
+    }[] = new Array(hashTableSize);
     const offsetTableBuffer = new Writer();
-    for (let i = 0; i < HASH_TABLE_SIZE; i++) {
+    let maxBucketOffset = 0;
+    for (let i = 0; i < hashTableSize; i++) {
       const offsetTable = offsetTables[i]!;
-      hashTable[i]!.offsetTableSize = offsetTable.length;
-      hashTable[i]!.offset = offsetTableBuffer.length;
+      hashTable[i] = {
+        hash: i,
+        offsetTableSize: offsetTable.length,
+        offset: offsetTableBuffer.length,
+      };
+      if (offsetTableBuffer.length > maxBucketOffset) {
+        maxBucketOffset = offsetTableBuffer.length;
+      }
 
       for (const entry of offsetTable) {
         if (codePointByteWidth == 4) {
@@ -305,11 +372,10 @@ export class PBFBuilder {
     }
 
     // build hash table
-    // The last bucket's offset covers every earlier bucket, so it is the
-    // largest stored offset. If it does not fit the 16-bit field the font
-    // cannot be represented; build() reports that or picks the other variant.
-    const offsetTableBytes = hashTable[hashTable.length - 1]!.offset;
-    const offsetTableOverflow = offsetTableBytes > 65535;
+    // Each bucket stores the 16-bit start offset of its slice in the offset
+    // tables. The slice can extend past 65535; only the start offset must fit.
+    const offsetTableBytes = offsetTableBuffer.length;
+    const offsetTableOverflow = maxBucketOffset > MAX_BUCKET_OFFSET;
     const hashTableBuffer = new Writer();
     for (const entry of hashTable) {
       hashTableBuffer.writeUint8(entry.hash);
@@ -324,7 +390,9 @@ export class PBFBuilder {
       codePointByteWidth,
       offsetByteWidth,
       glyphCount,
+      hashTableSize,
       offsetTableBytes,
+      maxBucketOffset,
       offsetTableOverflow,
       hashTable: hashTableBuffer.toBuffer(),
       offsetTable: offsetTableBuffer.toBuffer(),
@@ -366,9 +434,9 @@ export class PBFBuilder {
 
     if (result.offsetTableOverflow) {
       throw new Error(
-        `Font is too large for the PBF format: the offset tables need ` +
-          `${result.offsetTableBytes} bytes, but the 16-bit bucket offset ` +
-          `field allows only 65535`,
+        `Font is too large for the PBF format: a hash bucket starts at ` +
+          `${result.maxBucketOffset} bytes into the offset tables, but the ` +
+          `16-bit bucket offset field allows only 65535`,
       );
     }
 
@@ -378,7 +446,7 @@ export class PBFBuilder {
     header.writeUint8(this.fontHeight); // max height
     header.writeUint16LE(result.glyphCount); // number of glyphs
     header.writeUint16LE(this.wildcardCodepoint); // wildcard codepoint
-    header.writeUint8(HASH_TABLE_SIZE); // hash table size
+    header.writeUint8(result.hashTableSize); // hash table size
     header.writeUint8(result.codePointByteWidth); // codepoint byte width
     header.writeUint8(10); // header size
 

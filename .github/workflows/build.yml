@@ -29,6 +29,9 @@ jobs:
         with:
           bun-version: latest
 
+      - name: Run tests
+        run: bun test tool
+
       - name: Run build
         run: bun run ./build.js --region ${{ matrix.region }} --skip-previews
 

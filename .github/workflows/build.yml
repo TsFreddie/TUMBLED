@@ -59,6 +59,13 @@ jobs:
           path: ./artifacts
           merge-multiple: true
 
+      - name: Zip per-region packs
+        run: |
+          cd artifacts
+          for region in SC TC HC J K; do
+            zip "TUMBLED_${region}.zip" TUMBLED_${region}_*.pbl
+          done
+
       - name: Zip PBF files
         run: |
           cd artifacts
@@ -68,7 +75,6 @@ jobs:
         uses: softprops/action-gh-release@v1
         with:
           files: |
-            ./artifacts/*.pbl
             ./artifacts/*.zip
           generate_release_notes: true
         env:

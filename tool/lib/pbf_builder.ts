@@ -126,8 +126,16 @@ export class Writer {
   }
 }
 
+// FontMetaDataV3.hash_table_size is a uint8, so the bucket count is at most 255.
+// The hash table entry's bucket offset is a uint16, which caps the whole
+// offset-tables section at 65535 bytes. 255 buckets leave the last bucket
+// (whose start covers every earlier bucket) at 65538 bytes for the current
+// glyph set; 128 buckets keep every bucket start below the limit and no
+// bucket exceeds the 128-entry cache limit.
+const HASH_TABLE_SIZE = 128;
+
 const hasher = (codepoint: number) => {
-  return codepoint % 255;
+  return codepoint % HASH_TABLE_SIZE;
 };
 
 // Glyph bitmaps are zero-padded to a 32-bit word boundary (fontgen does the
@@ -160,10 +168,10 @@ export class PBFBuilder {
       hash: number;
       offsetTableSize: number;
       offset: number;
-    }[] = new Array(255);
+    }[] = new Array(HASH_TABLE_SIZE);
 
     // initialize hashTable
-    for (let i = 0; i < 255; i++) {
+    for (let i = 0; i < HASH_TABLE_SIZE; i++) {
       hashTable[i] = {
         hash: i,
         offsetTableSize: 0,
@@ -173,9 +181,9 @@ export class PBFBuilder {
 
     // initialize offsetTables
     const offsetTables: { codepoint: number; offset: number }[][] = new Array(
-      255,
+      HASH_TABLE_SIZE,
     );
-    for (let i = 0; i < 255; i++) {
+    for (let i = 0; i < HASH_TABLE_SIZE; i++) {
       offsetTables[i] = [];
     }
 
@@ -274,7 +282,7 @@ export class PBFBuilder {
 
     // build offset table
     const offsetTableBuffer = new Writer();
-    for (let i = 0; i < 255; i++) {
+    for (let i = 0; i < HASH_TABLE_SIZE; i++) {
       const offsetTable = offsetTables[i]!;
       hashTable[i]!.offsetTableSize = offsetTable.length;
       hashTable[i]!.offset = offsetTableBuffer.length;
@@ -295,9 +303,9 @@ export class PBFBuilder {
     }
 
     // build hash table
-    // Bucket 254's offset covers every earlier bucket, so it is the largest
-    // stored offset. If it does not fit the 16-bit field the font cannot be
-    // represented; build() reports that or picks the other variant.
+    // The last bucket's offset covers every earlier bucket, so it is the
+    // largest stored offset. If it does not fit the 16-bit field the font
+    // cannot be represented; build() reports that or picks the other variant.
     const offsetTableBytes = hashTable[hashTable.length - 1]!.offset;
     const offsetTableOverflow = offsetTableBytes > 65535;
     const hashTableBuffer = new Writer();
@@ -356,9 +364,9 @@ export class PBFBuilder {
 
     if (result.offsetTableOverflow) {
       throw new Error(
-        `Font is too large for the PBF format: buckets 0..253 need ` +
-          `${result.offsetTableBytes} bytes of offset tables, but the 16-bit ` +
-          `bucket offset field allows only 65535`,
+        `Font is too large for the PBF format: the offset tables need ` +
+          `${result.offsetTableBytes} bytes, but the 16-bit bucket offset ` +
+          `field allows only 65535`,
       );
     }
 
@@ -368,7 +376,7 @@ export class PBFBuilder {
     header.writeUint8(this.fontHeight); // max height
     header.writeUint16LE(result.glyphCount); // number of glyphs
     header.writeUint16LE(this.wildcardCodepoint); // wildcard codepoint
-    header.writeUint8(255); // hash table size
+    header.writeUint8(HASH_TABLE_SIZE); // hash table size
     header.writeUint8(result.codePointByteWidth); // codepoint byte width
     header.writeUint8(10); // header size
 

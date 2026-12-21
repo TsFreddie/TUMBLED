@@ -60,6 +60,7 @@ const state = {
   lang: "zh-CN",
   locales: [],
   version: null,
+  ghPagesSha: null,
   busy: false,
   status: null,
 };
@@ -225,6 +226,17 @@ async function loadVersion() {
   }
 }
 
+async function loadBranchSha() {
+  try {
+    const response = await fetch("https://api.github.com/repos/TsFreddie/TUMBLED/branches/gh-pages");
+    if (!response.ok) return null;
+    const json = await response.json();
+    return json.commit && json.commit.sha ? json.commit.sha : null;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchTranslationPo(locale) {
   const response = await fetch(TRANSLATIONS_RAW + "/" + encodeURIComponent(locale) + "/tintin.po");
   if (!response.ok) throw new Error("HTTP " + response.status);
@@ -233,10 +245,12 @@ async function fetchTranslationPo(locale) {
 
 async function fetchZip(region) {
   const name = "TUMBLED_" + region + ".zip";
-  const candidates = [
-    TUMBLED_CDN + "/" + name,
-    new URL("./zips/" + name, import.meta.url).href,
-  ];
+  const candidates = [];
+  if (state.ghPagesSha) {
+    candidates.push("https://cdn.jsdelivr.net/gh/TsFreddie/TUMBLED@" + state.ghPagesSha + "/zips/" + name);
+  }
+  candidates.push(TUMBLED_CDN + "/" + name);
+  candidates.push(new URL("./zips/" + name, import.meta.url).href);
   let last = "unknown error";
   for (const url of candidates) {
     try {
@@ -311,9 +325,10 @@ async function init() {
   $("translation").addEventListener("change", setSuggestedFontpack);
   $("form").addEventListener("submit", onSubmit);
 
-  const [locales, version] = await Promise.all([loadLocales(), loadVersion()]);
+  const [locales, version, sha] = await Promise.all([loadLocales(), loadVersion(), loadBranchSha()]);
   state.locales = locales;
   state.version = version;
+  state.ghPagesSha = sha;
   fillTranslationOptions();
   fillFontpackOptions();
   setSuggestedFontpack();

@@ -4,7 +4,7 @@
   // 5.4G gui/target/) on every change and eventually blows up / spams the
   // "exclude large folders" prompt.
   "include": ["build.js", "tool/**/*.ts"],
-  "exclude": ["node_modules", "gui", "build", "fonts", "images", "locale"],
+  "exclude": ["node_modules", "gui", "build", "fonts", "images"],
   "compilerOptions": {
     // Environment setup & latest features
     "lib": ["ESNext"],

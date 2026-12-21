@@ -12,6 +12,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        region: [SC, TC, HC, J, K]
 
     steps:
       - name: Checkout repository
@@ -26,12 +30,12 @@ jobs:
           bun-version: latest
 
       - name: Run build
-        run: bun run ./build.js --skip-previews
+        run: bun run ./build.js --region ${{ matrix.region }} --skip-previews
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: TUMBLED
+          name: TUMBLED_${{ matrix.region }}
           path: |
             ./build/*.pbf
             ./build/*.pbl
@@ -41,6 +45,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -49,8 +55,9 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: TUMBLED
+          pattern: TUMBLED_*
           path: ./artifacts
+          merge-multiple: true
 
       - name: Zip PBF files
         run: |

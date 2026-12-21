@@ -80,8 +80,8 @@ bun run ./bin/pbf.ts readchar build/TUMBLED_14.pbf 20013
 
 ```bash
 # pack a directory of numbered resources
-bun run ./bin/pbl.ts pack   build/pbl_en_CN_P2D -o build/TUMBLED_en_CN_P2D.pbl
-bun run ./bin/pbl.ts unpack build/TUMBLED_en_CN_P2D.pbl -o /tmp/pack
+bun run ./bin/pbl.ts pack   build/pbl_SC_P2D -o build/TUMBLED_SC_P2D.pbl
+bun run ./bin/pbl.ts unpack build/TUMBLED_SC_P2D.pbl -o /tmp/pack
 
 # language-pack manifests against a PebbleOS resource map
 bun run ./bin/pbl.ts langmap --resource-map /path/to/resource_map.json -o build/lang_map.json

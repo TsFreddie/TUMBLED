@@ -12,32 +12,30 @@ This font is designed for PebbleOS, containing 8192 Chinese characters, as well 
 
 ### Packs 字体包
 
-Packs are named `TUMBLED_<locale>_<watch>[_LITE|_MINI].pbl`. Each release ships
-the full pack plus reduced ones. The full packs include every font; the reduced
+Packs are named `TUMBLED_<region>_<watch>[_LITE].pbl`. Each release ships the
+full pack plus reduced ones. The full packs include every font; the reduced
 packs leave out the fonts that notifications never use. Every pack exists once
-per language.
+per region.
 
-字体包命名为 `TUMBLED_<语言>_<手表>[_LITE|_MINI].pbl`。每次发布都会提供完整包和精简包。完整包包括所有字体，精简包不包括通知不使用的字体。每种语言的包都提供完整的一份。
+字体包命名为 `TUMBLED_<区域>_<手表>[_LITE].pbl`。每次发布都会提供完整包和精简包。完整包包括所有字体，精简包不包括通知不使用的字体。每个区域的包都提供完整的一份。
 
 | Pack                     | Watch         | Slots | Aliases                                        |
 | ------------------------ | ------------- | ----- | ---------------------------------------------- |
-| `TUMBLED_*_P2D.pbl`      | Pebble 2 Duo  | 21    | none (TUMBLED_14/18/24/28, regular and bold)   |
-| `TUMBLED_*_P2D_LITE.pbl` | Pebble 2 Duo  | 21    | `14_BOLD`→`14`, `24`→`24_BOLD`, `28_BOLD`→`28` |
-| `TUMBLED_*_PT2.pbl`      | Pebble Time 2 | 21    | none (adds TUMBLED_36, regular and bold)       |
-| `TUMBLED_*_PT2_LITE.pbl` | Pebble Time 2 | 21    | `14_BOLD`→`14`, `36_BOLD`→`36`                 |
-| `TUMBLED_*_PT2_MINI.pbl` | Pebble Time 2 | 21    | LITE plus `18_BOLD`→`18`, only `Medium` uses   |
+| `TUMBLED_*_P2D.pbl`      | Pebble 2 Duo  | 30    | none (TUMBLED_14/18/24/28, regular and bold)   |
+| `TUMBLED_*_P2D_LITE.pbl` | Pebble 2 Duo  | 30    | `14_BOLD`→`14`, `24`→`24_BOLD`, `28_BOLD`→`28` |
+| `TUMBLED_*_PT2.pbl`      | Pebble Time 2 | 30    | none (adds TUMBLED_36, regular and bold)       |
+| `TUMBLED_*_PT2_LITE.pbl` | Pebble Time 2 | 30    | `14_BOLD`→`14`, `36_BOLD`→`36`                 |
 
-`TUMBLED_en_CN_*` keeps the system's own English strings, so it is the pack to
-use for an English watch: the TUMBLED fonts only add CJK to the built-in
-Gothic ones. `TUMBLED_zh_CN_*` also carries the Simplified Chinese UI catalog
-from [pebbleos-translations](https://github.com/coredevices/pebbleos-translations),
-so the whole watch interface is Chinese. Anything the TUMBLED fonts do not
-cover, such as Latin text and emoji, falls back to the system fonts in both.
+All packs are font-only: the firmware now keeps translations in separate files.
+Pick the pack for your region: `TUMBLED_SC_*` (Simplified Chinese), `TUMBLED_TC_*`
+(Traditional Chinese), `TUMBLED_HC_*` (Hong Kong), `TUMBLED_J_*` (Japanese) or
+`TUMBLED_K_*` (Korean). Anything the TUMBLED fonts do not cover, such as Latin
+text and emoji, falls back to the system fonts.
 
-`TUMBLED_en_CN_*` 不带翻译，界面保持系统自带的英文，只把点阵字体加到内置 Gothic 上。
-`TUMBLED_zh_CN_*` 额外包含来自 [pebbleos-translations](https://github.com/coredevices/pebbleos-translations)
-的简体中文界面翻译，手表界面与通知都会显示中文。两种包中，拉丁字母、emoji
-等点阵字体没有覆盖到的字符都会回退到系统字体。
+全部字体包只包含字体，固件现在使用独立的翻译文件。请按区域选择字体包：
+`TUMBLED_SC_*`（简体中文）、`TUMBLED_TC_*`（繁体中文）、`TUMBLED_HC_*`（香港）、
+`TUMBLED_J_*`（日语）、`TUMBLED_K_*`（韩语）。点阵字体没有覆盖到的字符
+（如拉丁字母、emoji 等）会回退到系统字体。
 
 ## Regional variants 区域字形
 
@@ -48,7 +46,7 @@ overrides named `<codepoint>-<region>.txt` next to the base glyph, for example
 records which codepoints are expected to carry regional variants.
 
 `bun run build.js --region TC` builds the full `TUMBLED_*_TC.pbf` set (and
-the corresponding `TUMBLED_zh_TW_*` packs). `--region TC,HC,J,K` or
+the corresponding `TUMBLED_TC_*` packs). `--region TC,HC,J,K` or
 `--all-regions` builds several; without a flag, only regions that actually
 contain variant glyphs are built. The base builds are always written without a
 region suffix.
@@ -144,9 +142,8 @@ bun run build.js
 ```
 
 The build compiles every `fonts/TUMBLED_<size>` project into `build/*.pbf`
-and packs every language in `build.js` (`en_CN` and `zh_CN`) into
-`build/TUMBLED_<locale>_<watch>.pbl`. The `zh_CN` catalog lives in
-`locale/`; see [locale/README.md](./locale/README.md) to update it.
+and packs every region in `build.js` (SC, TC, HC, J and K) into
+`build/TUMBLED_<region>_<watch>.pbl`.
 
 To regenerate the page character set after editing `tool/data/pages`:
 
@@ -201,8 +198,7 @@ See [gui/README.md](./gui/README.md) for details.
 
 ## Licenses
 
-This repository and packaged fonts are licensed under OFL 1.1. The translation
-catalog in `locale/` is Apache-2.0, from pebbleos-translations. The build tool
+This repository and packaged fonts are licensed under OFL 1.1. The build tool
 in `tool/` is MIT.
 
 ## Acknowledgements
@@ -215,5 +211,3 @@ for generating TUMBLED_14.
 [Source Han Sans](https://github.com/adobe-fonts/source-han-sans) ([OFL 1.1](https://github.com/adobe-fonts/source-han-sans/blob/master/LICENSE.txt) licensed) is used directly for generating TUMBLED_28 and TUMBLED_36.
 
 [Galmuri](https://github.com/quiple/galmuri) ([OFL 1.1](https://github.com/quiple/galmuri/blob/main/ofl.md) licensed) is used as the design for hangul glyphs for several fonts.
-
-[PebbleOS translations](https://github.com/coredevices/pebbleos-translations) ([Apache-2.0](https://github.com/coredevices/pebbleos-translations/blob/main/LICENSE) licensed) supplies the Simplified Chinese catalog used by the `zh_CN` packs.

@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 
 // Written into every pack's translation header.
-const VERSION = "1.11";
+const VERSION = "2.00-alpha1";
 
 // Font sizes in the TUMBLED family. Each one lives in fonts/TUMBLED_<size>.
 const SIZES = [14, 18, 24, 28, 36];
@@ -13,29 +13,16 @@ const SIZES = [14, 18, 24, 28, 36];
 // one-axis version. The other sizes come out even from the extraction alone.
 const BOLD_FLAGS = { 36: ["--bold-height", "1"] };
 
-// Language packs to build by default. A `po` entry is a vendored catalog from
-// coredevices/pebbleos-translations (see locale/README.md). Packs without a
-// catalog keep the system's built-in strings while still rendering CJK with
-// the TUMBLED fonts.
-const LANGS = [
-  { code: "en_CN", name: "English + TUMBLED", region: "SC" },
-  { code: "zh_CN", name: "简体中文 + TUMBLED", po: "locale/zh_CN.po", region: "SC" },
-];
-
 // Regional glyph sets. SC is the base drawn in fonts/TUMBLED_<size>/glyphs;
 // the others are overlays in the same directory named <codepoint>-<region>.txt
-// (for example 20013-J.txt). Each regional set gets its own font build and,
-// when a matching locale is configured, its own language pack.
-const REGIONS = [
-  { code: "SC", locale: "zh_CN", name: "简体中文 + TUMBLED" },
-  { code: "TC", locale: "zh_TW", name: "繁體中文 + TUMBLED" },
-  { code: "HC", locale: "zh_HK", name: "繁體中文（香港） + TUMBLED" },
-  { code: "J", locale: "ja", name: "日本語 + TUMBLED" },
-  { code: "K", locale: "ko", name: "한국어 + TUMBLED" },
-];
+// (for example 20013-J.txt). Every region gets its own font build and its own
+// font-only pack. Translations are separate files now, so each pack carries
+// only a placeholder catalog named after its region: TUMBLED_SC, TUMBLED_TC,
+// TUMBLED_HC, TUMBLED_J and TUMBLED_K.
+const REGIONS = ["SC", "TC", "HC", "J", "K"];
 
 // Font slots of each watch, in resource order. The built-in display fonts
-// (BITHAM_*, ROBOTO_*, DROID_SERIF_28_BOLD) get the closest existing CJK
+// (BITHAM_*, ROBOTO_*, DROID_SERIF_28_BOLD, LECO_*) get the closest existing CJK
 // font so Chinese renders there at the right size; the pack dedupes the
 // bytes, so pointing a slot at a font the pack already carries adds nothing
 // to the file. The base/extension pair is only aligned when the two PBF
@@ -47,14 +34,25 @@ const REGIONS = [
 //   ROBOTO_CONDENSED_21    (21) -> 18_BOLD
 //   ROBOTO_BOLD_SUBSET_49  (49) -> 36_BOLD / 28_BOLD
 //   DROID_SERIF_28_BOLD    (28) -> 28_BOLD
-// (36/36_BOLD exist on PT2 only; P2D tops out at 28.)
+//   LECO_20_BOLD_NUMBERS   (20) -> 18_BOLD
+//   LECO_26_BOLD_NUMBERS_AM_PM (26) -> 24_BOLD
+//   LECO_32_BOLD_NUMBERS   (32) -> 28_BOLD
+//   LECO_36_BOLD_NUMBERS   (36) -> 36_BOLD
+//   LECO_38_BOLD_NUMBERS   (38) -> 36_BOLD
+//   LECO_42_NUMBERS        (42) -> 36
+//   LECO_28_LIGHT_NUMBERS  (28) -> 28
+//   LECO_60_NUMBERS_AM_PM  (60) -> 36
+//   LECO_60_BOLD_NUMBERS_AM_PM (60) -> 36_BOLD
+// (36/36_BOLD exist on PT2 only; P2D tops out at 28. P2D uses 28/28_BOLD for
+// every LECO slot above 28.)
 //
 // The pack's resources are addressed by position: the firmware's `lang` file is
-// STRINGS followed by twenty font slots, in the order of
-// `resources/normal/base/resource_map.json` (which gained
+// STRINGS followed by twenty-nine font slots, in the order of
+// `pebble/apps/normal/resources/base/resource_map.json` (which gained
 // GOTHIC_36_EXTENDED/GOTHIC_36_BOLD_EXTENDED in PebbleOS e61256bb6, 36 px
-// non-Latin text for the notification card's Larger size). Both lists below
-// must therefore stay twenty entries long.
+// non-Latin text for the notification card's Larger size, and nine
+// LECO_*_EXTENDED slots in PebbleOS 498650bfbafe). Both lists below must
+// therefore stay twenty-nine entries long.
 const P2D_SLOTS = [
   "TUMBLED_14",            // GOTHIC_14_EXTENDED
   "TUMBLED_14_BOLD",       // GOTHIC_14_BOLD_EXTENDED
@@ -76,6 +74,15 @@ const P2D_SLOTS = [
   "TUMBLED_18_BOLD",       // ROBOTO_CONDENSED_21 (21)
   "TUMBLED_28_BOLD",       // ROBOTO_BOLD_SUBSET_49 (49)
   "TUMBLED_28_BOLD",       // DROID_SERIF_28_BOLD (28)
+  "TUMBLED_18_BOLD",       // LECO_20_BOLD_NUMBERS (20)
+  "TUMBLED_24_BOLD",       // LECO_26_BOLD_NUMBERS_AM_PM (26)
+  "TUMBLED_28_BOLD",       // LECO_32_BOLD_NUMBERS (32)
+  "TUMBLED_28_BOLD",       // LECO_36_BOLD_NUMBERS (36)
+  "TUMBLED_28_BOLD",       // LECO_38_BOLD_NUMBERS (38)
+  "TUMBLED_28",            // LECO_42_NUMBERS (42)
+  "TUMBLED_28",            // LECO_28_LIGHT_NUMBERS (28)
+  "TUMBLED_28",            // LECO_60_NUMBERS_AM_PM (60)
+  "TUMBLED_28_BOLD",       // LECO_60_BOLD_NUMBERS_AM_PM (60)
 ];
 
 const PT2_SLOTS = [
@@ -99,11 +106,20 @@ const PT2_SLOTS = [
   "TUMBLED_18_BOLD",       // ROBOTO_CONDENSED_21 (21)
   "TUMBLED_36_BOLD",       // ROBOTO_BOLD_SUBSET_49 (49)
   "TUMBLED_28_BOLD",       // DROID_SERIF_28_BOLD (28)
+  "TUMBLED_18_BOLD",       // LECO_20_BOLD_NUMBERS (20)
+  "TUMBLED_24_BOLD",       // LECO_26_BOLD_NUMBERS_AM_PM (26)
+  "TUMBLED_28_BOLD",       // LECO_32_BOLD_NUMBERS (32)
+  "TUMBLED_36_BOLD",       // LECO_36_BOLD_NUMBERS (36)
+  "TUMBLED_36_BOLD",       // LECO_38_BOLD_NUMBERS (38)
+  "TUMBLED_36",            // LECO_42_NUMBERS (42)
+  "TUMBLED_28",            // LECO_28_LIGHT_NUMBERS (28)
+  "TUMBLED_36",            // LECO_60_NUMBERS_AM_PM (60)
+  "TUMBLED_36_BOLD",       // LECO_60_BOLD_NUMBERS_AM_PM (60)
 ];
 
 // A silent off-by-one here shifts every font after it: the firmware maps the
 // pack's resources to its slots by position.
-const LANG_FONT_SLOTS = 20;
+const LANG_FONT_SLOTS = 29;
 for (const [name, slots] of [["P2D", P2D_SLOTS], ["PT2", PT2_SLOTS]]) {
   if (slots.length !== LANG_FONT_SLOTS) {
     throw new Error(
@@ -113,8 +129,7 @@ for (const [name, slots] of [["P2D", P2D_SLOTS], ["PT2", PT2_SLOTS]]) {
   }
 }
 // Reduced packs point the bold-only slots at the font notifications actually
-// reach, so every built-in text size stays a distinct design. MINI
-// additionally aliases 18_BOLD, which only the Medium content size uses.
+// reach, so every built-in text size stays a distinct design.
 const ALIASES = {
   P2D_LITE: {
     TUMBLED_14_BOLD: "TUMBLED_14",
@@ -125,20 +140,14 @@ const ALIASES = {
     TUMBLED_14_BOLD: "TUMBLED_14",
     TUMBLED_36_BOLD: "TUMBLED_36",
   },
-  PT2_MINI: {
-    TUMBLED_14_BOLD: "TUMBLED_14",
-    TUMBLED_18_BOLD: "TUMBLED_18",
-    TUMBLED_36_BOLD: "TUMBLED_36",
-  },
 };
 
-// One pack per watch and reduction level, TUMBLED_<locale>_<pack>.pbl.
+// One pack per watch and reduction level, TUMBLED_<region>_<pack>.pbl.
 const PACKS = [
   { name: "P2D", slots: P2D_SLOTS, aliases: null },
   { name: "P2D_LITE", slots: P2D_SLOTS, aliases: "P2D_LITE" },
   { name: "PT2", slots: PT2_SLOTS, aliases: null },
   { name: "PT2_LITE", slots: PT2_SLOTS, aliases: "PT2_LITE" },
-  { name: "PT2_MINI", slots: PT2_SLOTS, aliases: "PT2_MINI" },
 ];
 
 const args = process.argv.slice(2);
@@ -173,46 +182,36 @@ const hasRegionGlyphs = (region) => {
   return false;
 };
 
-const regionalCodes = REGIONS.slice(1).map((region) => region.code);
+const regionalCodes = REGIONS.filter((region) => region !== "SC");
 let selectedRegions;
 if (forcedRegions) {
   for (const region of forcedRegions) {
-    if (!regionalCodes.includes(region)) {
-      throw new Error(`Unknown region ${region}; expected one of ${regionalCodes.join(", ")}`);
+    if (!REGIONS.includes(region)) {
+      throw new Error(`Unknown region ${region}; expected one of ${REGIONS.join(", ")}`);
     }
   }
-  selectedRegions = forcedRegions;
+  selectedRegions = [...new Set(forcedRegions)];
 } else if (hasArg("--all-regions")) {
-  selectedRegions = regionalCodes;
+  selectedRegions = [...REGIONS];
 } else {
-  selectedRegions = regionalCodes.filter(hasRegionGlyphs);
+  selectedRegions = ["SC", ...regionalCodes.filter(hasRegionGlyphs)];
 }
+const activeRegions = [...new Set(selectedRegions)];
 
 fs.mkdirSync("build/", { recursive: true });
 
-// A vendored catalog is used as-is except for the version and the name, which
-// keep the packs identifiable on the watch.
-function translation(lang) {
-  if (!lang.po) {
-    return `msgid ""
+// Every pack is font-only now: the firmware keeps translations in separate
+// files. Slot 0 still needs a gettext catalog, so write a placeholder one at
+// runtime, named after the region: TUMBLED_SC, TUMBLED_TC, ...
+function placeholderTranslation(region) {
+  return `msgid ""
 msgstr ""
 "Project-Id-Version: ${VERSION}\\n"
-"Language: ${lang.code}\\n"
-"Name: ${lang.name}\\n"
+"Language: ${region}\\n"
+"Name: TUMBLED_${region}\\n"
 "Content-Type: text/plain; charset=utf-8\\n"
 "Content-Transfer-Encoding: 8bit\\n"
 `;
-  }
-
-  const source = fs.readFileSync(lang.po, "utf8");
-  const version = /^"Project-Id-Version:.*"$/mu;
-  const name = /^"Name:.*"$/mu;
-  if (!version.test(source) || !name.test(source)) {
-    throw new Error(`${lang.po}: no Project-Id-Version/Name in the header`);
-  }
-  return source
-    .replace(version, `"Project-Id-Version: ${VERSION}\\n"`)
-    .replace(name, `"Name: ${lang.name}\\n"`);
 }
 
 const regionSuffix = (region) => (region === "SC" ? "" : `_${region}`);
@@ -227,13 +226,13 @@ const buildFonts = async (region) => {
   }
 };
 
-const buildPacks = async (lang, region) => {
-  const po = `build/${lang.code}.po`;
-  fs.writeFileSync(po, translation(lang));
+const buildPacks = async (region) => {
+  const po = `build/TUMBLED_${region}.po`;
+  fs.writeFileSync(po, placeholderTranslation(region));
   const suffixPart = regionSuffix(region);
 
   for (const pack of PACKS) {
-    const dir = `build/pbl_${lang.code}_${pack.name}${suffixPart}`;
+    const dir = `build/pbl_${region}_${pack.name}`;
     const aliases = pack.aliases ? ALIASES[pack.aliases] : {};
 
     fs.rmSync(dir, { recursive: true, force: true });
@@ -251,29 +250,14 @@ const buildPacks = async (lang, region) => {
       fs.copyFileSync(`build/${font}${suffixPart}.pbf`, file);
     });
 
-    await $`bun run ./tool/bin/pbl.ts pack ${dir} -o build/TUMBLED_${lang.code}_${pack.name}.pbl`;
+    await $`bun run ./tool/bin/pbl.ts pack ${dir} -o build/TUMBLED_${region}_${pack.name}.pbl`;
   }
 };
 
-for (const region of ["SC", ...selectedRegions]) {
+for (const region of activeRegions) {
   await buildFonts(region);
 }
 
-const langsForRegion = (region) => {
-  if (region === "SC") return LANGS;
-  const config = REGIONS.find((item) => item.code === region);
-  if (!config) return [];
-  return [
-    {
-      code: config.locale,
-      name: config.name,
-      region,
-    },
-  ];
-};
-
-for (const region of ["SC", ...selectedRegions]) {
-  for (const lang of langsForRegion(region)) {
-    await buildPacks(lang, region);
-  }
+for (const region of activeRegions) {
+  await buildPacks(region);
 }

@@ -46,11 +46,20 @@ export const EMERY_LANG_LAYOUT: readonly string[] = [
   "ROBOTO_CONDENSED_21_EXTENDED",
   "ROBOTO_BOLD_SUBSET_49_EXTENDED",
   "DROID_SERIF_28_BOLD_EXTENDED",
+  "LECO_20_BOLD_NUMBERS_EXTENDED",
+  "LECO_26_BOLD_NUMBERS_AM_PM_EXTENDED",
+  "LECO_32_BOLD_NUMBERS_EXTENDED",
+  "LECO_36_BOLD_NUMBERS_EXTENDED",
+  "LECO_38_BOLD_NUMBERS_EXTENDED",
+  "LECO_42_NUMBERS_EXTENDED",
+  "LECO_28_LIGHT_NUMBERS_EXTENDED",
+  "LECO_60_NUMBERS_AM_PM_EXTENDED",
+  "LECO_60_BOLD_NUMBERS_AM_PM_EXTENDED",
 ];
 
 /**
  * Read the ordered resource list of the `lang` file from a PebbleOS
- * resource_map.json (e.g. resources/normal/base/resource_map.json).
+ * resource_map.json (e.g. pebble/apps/normal/resources/base/resource_map.json).
  */
 export const langLayoutFromResourceMap = (
   resourceMapPath: string,

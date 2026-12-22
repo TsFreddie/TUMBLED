@@ -55,6 +55,18 @@ bun run ./tool/scripts/regional_mapping.ts SC.ttf TC.ttf HC.ttf J.ttf K.ttf
 For a face inside a TTC, append `#index` to the path (for example
 `NotoSansCJK-VF.ttc#2`). The result is written to `./regional_mapping.json`.
 
+## Weak regional glyph cleanup
+
+A mapping value ending in `-` is a weak regional difference: it is ignored for
+fonts 24px and smaller, so any `<codepoint>-<suffix>.txt` file that only serves
+such a weak mapping at those sizes is unused. Remove them with:
+
+```bash
+bun run ./tool/scripts/cleanup_unused_glyphs.ts
+```
+
+Pass `--dry-run` to list files without deleting them.
+
 ## PBF commands
 
 ```bash

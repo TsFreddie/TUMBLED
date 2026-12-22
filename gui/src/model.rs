@@ -314,7 +314,9 @@ impl FontProject {
 
     /// Resolve what to show for a region. A missing regional glyph falls back
     /// to the SC glyph for display, and the returned flag marks that the
-    /// regional variant itself still needs to be supplied.
+    /// regional variant itself still needs to be supplied. The suffix comes
+    /// from `suffix_for`, which returns None for weak `-` mappings at 24px and
+    /// below, so those cells are never marked missing.
     pub fn display_glyph(&self, codepoint: u32, suffix: Option<&str>) -> (Option<&Glyph>, bool) {
         if let Some(suffix) = suffix {
             if let Some(glyph) = self.regional_glyph(codepoint, suffix) {

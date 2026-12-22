@@ -6,6 +6,7 @@
     "build": "bun run ./build.js",
     "pages": "bun run ./tool/scripts/combine.ts",
     "regional": "bun run ./tool/scripts/regional_mapping.ts",
+    "cleanup-glyphs": "bun run ./tool/scripts/cleanup_unused_glyphs.ts",
     "typecheck": "bun check",
     "test": "bun test tool"
   },

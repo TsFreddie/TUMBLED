@@ -201,6 +201,8 @@ mod tests {
         let mut m = mapping();
         assert_eq!(m.suffix_for(20013, "TC", 24), Some("TC"));
         assert_eq!(m.toggle_weak(20013, "TC"), Some("TC-".to_owned()));
+        assert_eq!(m.suffix_for(20013, "TC", 14), None);
+        assert_eq!(m.suffix_for(20013, "TC", 18), None);
         assert_eq!(m.suffix_for(20013, "TC", 24), None);
         assert_eq!(m.suffix_for(20013, "TC", 28), Some("TC"));
         assert_eq!(m.suffix_for(20013, "HC", 24), None);

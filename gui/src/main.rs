@@ -30,6 +30,7 @@ const RED: Color32 = Color32::from_rgb(190, 70, 70);
 const MUTED: Color32 = Color32::from_rgb(110, 116, 128);
 const SCRIPT_MARK: Color32 = Color32::from_rgb(105, 88, 190);
 const BOOKMARK: Color32 = Color32::from_rgb(196, 148, 30);
+const WEAK_MISSING: Color32 = Color32::from_rgb(122, 143, 160);
 
 #[derive(Default, Serialize, Deserialize)]
 struct UiPrefs {
@@ -1697,6 +1698,13 @@ impl TumbledApp {
                                     .suffix_for(codepoint, &self.region, project.height);
                             let (glyph, regional_missing) =
                                 project.display_glyph(codepoint, suffix);
+                            let weak_missing = suffix.is_none()
+                                && self
+                                    .regional
+                                    .weak_suffix_for(codepoint, &self.region, project.height)
+                                    .is_some_and(|target| {
+                                        project.regional_glyph(codepoint, target).is_none()
+                                    });
                             let marked = if let Some(script) = active_script.as_deref() {
                                 let mapping = regional.variants_for(codepoint);
                                 let text = project
@@ -1714,6 +1722,7 @@ impl TumbledApp {
                                 codepoint,
                                 glyph,
                                 regional_missing,
+                                weak_missing,
                                 marked,
                                 last_codepoint == Some(codepoint),
                                 bookmarked,
@@ -2101,6 +2110,7 @@ impl TumbledApp {
                                         false,
                                         false,
                                         false,
+                                        false,
                                         76.0,
                                         3.0,
                                     );
@@ -2113,6 +2123,7 @@ impl TumbledApp {
                                             project,
                                             editor.codepoint,
                                             Some(glyph),
+                                            false,
                                             false,
                                             false,
                                             false,
@@ -3687,6 +3698,7 @@ fn draw_char_cell(
     codepoint: u32,
     glyph: Option<&Glyph>,
     regional_missing: bool,
+    weak_missing: bool,
     marked: bool,
     last_edited: bool,
     bookmarked: bool,
@@ -3699,6 +3711,8 @@ fn draw_char_cell(
     let border = if let Some(glyph) = glyph {
         let background = if regional_missing {
             Color32::from_rgb(255, 243, 224)
+        } else if weak_missing {
+            Color32::from_rgb(240, 246, 250)
         } else if last_edited {
             Color32::from_rgb(230, 242, 255)
         } else if bookmarked {
@@ -3718,6 +3732,8 @@ fn draw_char_cell(
             ppp,
             if regional_missing {
                 Color32::from_rgb(95, 75, 35)
+            } else if weak_missing {
+                Color32::from_rgb(70, 88, 102)
             } else {
                 Color32::BLACK
             },
@@ -3736,6 +3752,14 @@ fn draw_char_cell(
                 "!",
                 FontId::proportional(size * 0.25),
                 ORANGE,
+            );
+        } else if weak_missing {
+            painter.text(
+                egui::pos2(rect.right() - 3.0, rect.top() + 1.0),
+                Align2::RIGHT_TOP,
+                "~",
+                FontId::proportional(size * 0.25),
+                WEAK_MISSING,
             );
         }
         if last_edited {
@@ -3762,6 +3786,8 @@ fn draw_char_cell(
             SCRIPT_MARK
         } else if regional_missing {
             ORANGE
+        } else if weak_missing {
+            WEAK_MISSING
         } else {
             Color32::from_rgb(220, 230, 220)
         }
@@ -3813,6 +3839,12 @@ fn draw_char_cell(
     let mut title = if regional_missing {
         format!(
             "U+{:04X}  {} · 该地区字形缺失，当前显示 SC 版本",
+            codepoint,
+            char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
+        )
+    } else if weak_missing {
+        format!(
+            "U+{:04X}  {} · 弱区域差异在 24px 及以下忽略，当前显示 SC 版本",
             codepoint,
             char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
         )
@@ -3939,6 +3971,7 @@ fn draw_git_glyph_column(
                     project,
                     codepoint,
                     Some(glyph),
+                    false,
                     false,
                     false,
                     false,

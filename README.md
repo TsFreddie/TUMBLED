@@ -58,9 +58,10 @@ contain variant glyphs are built. The base builds are always written without a
 region suffix.
 
 A mapping value ending in `-` is a weak regional difference: it is ignored for
-fonts 24px and smaller (the font page also does not mark it as missing), while
-28px and 36px fonts still use the regional glyph. In the editor, pressing `Z`
-toggles the current codepoint's mapping between the normal and weak forms.
+fonts 24px and smaller (the font page marks it with a distinct weak-missing
+style instead of the regular missing state), while 28px and 36px fonts still
+use the regional glyph. In the editor, pressing `Z` toggles the current
+codepoint's mapping between the normal and weak forms.
 
 ## Variants
 

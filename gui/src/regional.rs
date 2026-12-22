@@ -120,6 +120,21 @@ impl RegionalMapping {
         Some(target)
     }
 
+    /// The target suffix of a weak mapping that is ignored at this height.
+    /// The glyph is not needed there, but the GUI still marks the cell with
+    /// a distinct weak-missing style rather than hiding it completely.
+    pub fn weak_suffix_for(&self, codepoint: u32, region: &str, height: i32) -> Option<&str> {
+        if region == self.base {
+            return None;
+        }
+        let raw = self.raw_value(codepoint, region)?;
+        let target = Self::target_text(raw);
+        if target == self.base || !raw.ends_with('-') || height > 24 {
+            return None;
+        }
+        Some(target)
+    }
+
     /// Resolve the effective target through mapping chains, ignoring the
     /// weak-mapping dash. Used only for the Z toggle's group operation.
     fn effective_target(&self, codepoint: u32, region: &str) -> Option<String> {
@@ -207,6 +222,9 @@ mod tests {
         assert_eq!(m.suffix_for(20013, "TC", 28), Some("TC"));
         assert_eq!(m.suffix_for(20013, "HC", 24), None);
         assert_eq!(m.suffix_for(20013, "HC", 36), Some("TC"));
+        assert_eq!(m.weak_suffix_for(20013, "TC", 24), Some("TC"));
+        assert_eq!(m.weak_suffix_for(20013, "TC", 14), Some("TC"));
+        assert_eq!(m.weak_suffix_for(20013, "TC", 28), None);
     }
 
     #[test]

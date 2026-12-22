@@ -55,8 +55,10 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
   is the base glyph set.
   For mapped regional codepoints, a missing regional file falls back to the SC
   bitmap but is marked orange and counted as missing; unmapped codepoints
-  simply use SC and are not counted as missing. Regions sharing a mapping
-  target share one editor and one file (for example `TC`/`HC` mapping to `TC`).
+  simply use SC and are not counted as missing. A weak mapping ignored at
+  24px and below is marked with a distinct pale blue-grey `~` weak-missing
+  style instead. Regions sharing a mapping target share one editor and one
+  file (for example `TC`/`HC` mapping to `TC`).
   Regional glyphs save as `fonts/<project>/glyphs/<codepoint>-<suffix>.txt`.
   Switching regions keeps the same canvas zoom and pan; those are shared by
   all regions of the current glyph. While editing a regional glyph, press `Z`

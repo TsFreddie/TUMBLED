@@ -18,9 +18,9 @@ Open: https://tsfreddie.github.io/TUMBLED/
 
 The page takes the translation's STRINGS catalog, all 29 font slots from
 TUMBLED, and sets the header Name to "<language name> (TUMBLED)".
-It sets the header Language to the synthetic locale `x-tmb` rather than the
-translation's locale, so the phone app's language pack auto-update does not
-match the pack.
+It sets the header Language to a TUMBLED language subtag `tb_XX` (e.g.
+`zh_CN` -> `tb_CN`) instead of the translation's locale, so the phone app's
+language pack auto-update does not match the pack to an official one.
 
 ## Files
 

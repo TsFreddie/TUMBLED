@@ -98,7 +98,9 @@ cargo run -- --project TUMBLED_24 --script baogai --page 3
   the 耳刀旁 radical `阝`/`⻖`/`⻏`. The script entry point is
   `fn indicate(unicode, mapping, text) -> bool`; `unicode` is the codepoint,
   `mapping` is a Rhai map of region to target suffix for that character, and
-  `text` is the base glyph's self-contained text format. A true result draws a
+  `text` is the self-contained text format of the glyph for the currently
+  selected region (the base glyph in SC, else its regional variant with base
+  fallback). A true result draws a
   purple marker/border. Use the `只看标记` checkbox to show only matching
   characters. `script/` is git-ignored; only indicate scripts are supported for
   now.

@@ -84,7 +84,7 @@ struct TumbledApp {
     scripts: ScriptStore,
     active_script: Option<String>,
     only_marked: bool,
-    script_page_marks: HashMap<(String, String, usize), HashSet<u32>>,
+    script_page_marks: HashMap<(String, String, String, usize), HashSet<u32>>,
     glyph_clipboard: Option<Glyph>,
     editor_views: HashMap<String, EditorView>,
     last_glyph: Option<LastGlyph>,
@@ -1548,7 +1548,12 @@ impl TumbledApp {
         let mut visible_codepoints = page.codepoints.clone();
         if self.only_marked {
             if let Some(script) = script_for_page.as_deref() {
-                let cache_key = (project.name.clone(), script.to_owned(), self.current_page);
+                let cache_key = (
+                    project.name.clone(),
+                    script.to_owned(),
+                    self.region.clone(),
+                    self.current_page,
+                );
                 let marks = if let Some(marks) = self.script_page_marks.get(&cache_key) {
                     marks.clone()
                 } else {
@@ -1563,6 +1568,7 @@ impl TumbledApp {
                                 &self.scripts,
                                 *codepoint,
                                 script,
+                                &self.region,
                             )
                         })
                         .collect();
@@ -1706,12 +1712,14 @@ impl TumbledApp {
                                         project.regional_glyph(codepoint, target).is_none()
                                     });
                             let marked = if let Some(script) = active_script.as_deref() {
-                                let mapping = regional.variants_for(codepoint);
-                                let text = project
-                                    .glyph(codepoint)
-                                    .map(Glyph::to_text)
-                                    .unwrap_or_default();
-                                scripts.indicate(script, codepoint, &mapping, &text)
+                                script_marked(
+                                    project,
+                                    regional,
+                                    scripts,
+                                    codepoint,
+                                    script,
+                                    &self.region,
+                                )
                             } else {
                                 false
                             };
@@ -3677,16 +3685,21 @@ fn coverage_color(covered: usize, total: usize) -> Color32 {
     }
 }
 
+/// Whether an indicator script matches the glyph text for the selected region
+/// (the base glyph in SC, otherwise its regional variant with base fallback).
 fn script_marked(
     project: &FontProject,
     regional: &RegionalMapping,
     scripts: &ScriptStore,
     codepoint: u32,
     script: &str,
+    region: &str,
 ) -> bool {
     let mapping = regional.variants_for(codepoint);
+    let suffix = regional.suffix_for(codepoint, region, project.height);
     let text = project
-        .glyph(codepoint)
+        .display_glyph(codepoint, suffix)
+        .0
         .map(Glyph::to_text)
         .unwrap_or_default();
     scripts.indicate(script, codepoint, &mapping, &text)
@@ -5033,5 +5046,65 @@ mod goto_tests {
         assert_eq!(parse_codepoint_query(""), None);
         assert_eq!(parse_codepoint_query("not-a-codepoint"), None);
         assert_eq!(parse_codepoint_query("U+110000"), None);
+    }
+}
+
+#[cfg(test)]
+mod script_marked_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn glyph(width: usize, data: Vec<bool>) -> Glyph {
+        Glyph {
+            advance: 4,
+            top: 0,
+            left: 0,
+            width,
+            height: 1,
+            data,
+        }
+    }
+
+    #[test]
+    fn script_marked_uses_selected_region_variant() {
+        let root = std::env::temp_dir().join(format!(
+            "tumbled-gui-script-marked-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("script")).unwrap();
+        std::fs::write(
+            root.join("script/test.rhai"),
+            r###"fn indicate(unicode, mapping, text) {
+    let lines = text.split("\n");
+    lines.len() >= 2 && lines[1] == "##"
+}"###,
+        )
+        .unwrap();
+        let scripts = ScriptStore::load(&root);
+        let project = FontProject {
+            dir: root.clone(),
+            name: "TUMBLED_TEST".to_owned(),
+            height: 16,
+            wildcard_codepoint: 9647,
+            ref_top: 0,
+            glyphs: BTreeMap::from([(1, glyph(1, vec![true])), (2, glyph(2, vec![true, true]))]),
+            regional_glyphs: BTreeMap::from([((1, "TC".to_owned()), glyph(2, vec![true, true]))]),
+            default_advance: 4,
+        };
+        let mut mapping = RegionalMapping::default();
+        mapping.variants.insert(
+            "1".to_owned(),
+            BTreeMap::from([("TC".to_owned(), "TC".to_owned())]),
+        );
+        assert!(!script_marked(
+            &project, &mapping, &scripts, 1, "test", "SC"
+        ));
+        assert!(script_marked(&project, &mapping, &scripts, 1, "test", "TC"));
+        assert!(script_marked(&project, &mapping, &scripts, 2, "test", "SC"));
+        assert!(!script_marked(
+            &project, &mapping, &scripts, 3, "test", "SC"
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

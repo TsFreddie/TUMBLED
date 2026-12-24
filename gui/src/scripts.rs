@@ -68,8 +68,8 @@ impl ScriptStore {
     ///
     /// The script function is:
     ///   fn indicate(unicode, mapping, text) -> bool
-    /// mapping is a Rhai map of region -> target suffix; text is the base
-    /// glyph's self-contained text format.
+    /// mapping is a Rhai map of region -> target suffix; text is the
+    /// self-contained text format of the glyph for the selected region.
     pub fn indicate(
         &self,
         script: &str,

@@ -5,7 +5,7 @@ import path from "path";
 // Written into every pack's translation header. Keep it under 10 bytes: the
 // firmware parses Project-Id-Version into a 10-byte buffer and rejects the
 // whole catalog metadata when the value is longer.
-const VERSION = "2.00a3";
+const VERSION = "2.00a4";
 
 // Font sizes in the TUMBLED family. Each one lives in fonts/TUMBLED_<size>.
 const SIZES = [14, 18, 24, 28, 36];
